@@ -3,18 +3,12 @@ Author: RR
 Python Version: 3.10.12
 Purpose: 
 - Ingest skyblock data through MediaWiki API
-- Cache local revisions of wiki data in local SQLite database
-- Extract and chunk text into ChromaDB via CUDA-acclerated embeddings
+- Format and clean data so that it is ready to be chunked
 """
-
-import os
-import time
+import re
 import sqlite3
 from curl_cffi import requests
 from bs4 import BeautifulSoup
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_chroma import Chroma
 
 API_URL = "https://hypixelskyblock.minecraft.wiki/api.php"
 HEADERS = {
@@ -73,86 +67,166 @@ def get_single_page(title):
     # Soup is a data parser/cleaner
     soup = BeautifulSoup(raw_html, "html.parser")
 
-    # Get rid of footer and UI element noise
+    # Get rid of footer, UI element noise, editor tags, and citations
     unwanted_selectors = [
         ".mw-editsection", ".toc", "style", "script", 
         ".reference", ".reflist", ".catlinks", ".vertical-navbox",
         "#catlinks", ".printfooter", ".mw-authority-control",
         ".navbox", ".navbox-container", ".navbox-inner", ".navbox-subgroup",
-        "table.navbox", "div.navbox", ".navbox-styles"
+        "table.navbox", "div.navbox", ".navbox-styles",
+        "sup", "abbr", ".inline-template", ".noprint"
     ]
     for element in soup.select(", ".join(unwanted_selectors)):
         element.decompose()
 
+    # Strip dynamic API elements completely (images, real-time market data, etc.)
+    dynamic_price_selectors = [
+        "span[data-auction-house]", 
+        "span[data-bazaar]", 
+        ".auction-house-data-output", 
+        ".bazaar-data-output",
+        ".spriteicon",
+        ".mw-file-element"
+    ]
+    for dynamic_el in soup.select(", ".join(dynamic_price_selectors)):
+        dynamic_el.decompose()
+
     # Strip out History, Trivia and Navigation sections (more noise reduction)
-    unwanted_sections = {"history", "trivia", "navigation", "references", "gallery", "external links"}
-    
-    for heading in soup.find_all(["h2", "h3"]):
-        heading_id = heading.get("id", "").lower()
-        heading_text = heading.get_text(strip=True).lower()
+        unwanted_sections = {"history", "trivia", "navigation", "references", "gallery", "external links", "dialogue"}
         
-        if any(sec in heading_id or sec in heading_text for sec in unwanted_sections):
-            target_node = heading.parent if heading.parent and "mw-heading" in heading.parent.get("class", []) else heading
-            curr = target_node.next_sibling
+        for heading in soup.find_all(["h2", "h3"]):
+            heading_id = heading.get("id", "").lower()
+            heading_text = heading.get_text(strip=True).lower()
+            
+            if any(sec in heading_id or sec in heading_text for sec in unwanted_sections):
+                target_node = heading.parent if heading.parent and "mw-heading" in heading.parent.get("class", []) else heading
+                curr = target_node.next_sibling
+    
+                while curr:
+                    next_node = curr.next_sibling
+                    if curr.name in ["h2", "h3"] or (getattr(curr, "name", None) == "div" and "mw-heading" in curr.get("class", [])):
+                        break
+                    if hasattr(curr, "decompose"):
+                        curr.decompose()
+                    curr = next_node
+                    
+                target_node.decompose()
 
-            while curr:
-                next_node = curr.next_sibling
-                if curr.name in ["h2", "h3"] or (getattr(curr, "name", None) == "div" and "mw-heading" in curr.get("class", [])):
-                    break
-                if hasattr(curr, "decompose"):
-                    curr.decompose()
-                curr = next_node
-                
-            target_node.decompose()
+    # Process Infoboxes into explicit key-value strings before general section processing
+    infoboxes = soup.select(".portable-infobox, table.infobox, .infobox, .info-wrapper, .item-box, [class*='infobox']")
+    for box in infoboxes:
+        kv_pairs = []
 
+        for node in box.descendants:
+            if getattr(node, "name", None) is None:
+                continue
+            
+            # Sub-headers within infoboxes
+            if "infobox-header" in node.get("class", []):
+                header_text = node.get_text(" ", strip=True)
+                # Ignore empty header placeholders left over from dynamic price removal
+                if header_text and not any(ph in header_text.lower() for ph in ["auction house prices", "bazaar"]):
+                    kv_pairs.append(f"\n#### {header_text}")
 
+            # Extract row labels and values cleanly on a single line
+            elif "infobox-row-container" in node.get("class", []):
+                label_el = node.select_one(".infobox-row-label")
+                val_el = node.select_one(".infobox-row-value")
+
+                if label_el and val_el:
+                    key = label_el.get_text(" ", strip=True)
+                    val = val_el.get_text(" ", strip=True)
+                    # Filter out key-value pairs with empty or useless dynamic placeholder values
+                    if key and val and val != "???" and not val.startswith("(not including:"):
+                        kv_pairs.append(f"**{key}:** {val}")
+                elif val_el and not label_el:
+                    val = val_el.get_text(" ", strip=True)
+                    if val and val != "???":
+                        kv_pairs.append(val)
+
+        if kv_pairs:
+            infobox_md = "\n### Infobox Summary\n" + "\n".join(kv_pairs) + "\n"
+            box.replace_with(soup.new_string(infobox_md))
+        else:
+            box.decompose()
+
+    # Unwrap inline formatting elements to unify text streams within paragraphs
+    inline_tags = ["a", "span", "b", "strong", "i", "em", "small", "code"]
+    for tag in soup.find_all(inline_tags):
+        tag.unwrap()
+
+    # Replace <p> tags with inline merged text blocks
+    for p in soup.find_all("p"):
+        p_text = " ".join(p.get_text().split())
+        if p_text:
+            p.replace_with(soup.new_string(f"\n{p_text}\n"))
+
+    # Process <dd> definition list items into clean single-line blocks
+    for dd in soup.find_all("dd"):
+        dd_text = " ".join(dd.get_text().split())
+        if dd_text:
+            dd.replace_with(soup.new_string(f"\n{dd_text}\n"))
+
+    # Process <li> elements outside tables into clean single-line bullet points
+    for li in soup.find_all("li"):
+        if not li.find_parent("table"):
+            li_text = " ".join(li.get_text().split())
+            if li_text:
+                li.replace_with(soup.new_string(f"\n• {li_text}\n"))
+
+    # Format remaining page headings cleanly into Markdown headers with the item title context
+    page_title = parse_info.get("title", title)
+    for h in soup.find_all(["h2", "h3", "h4"]):
+        h_text = " ".join(h.get_text().split())
+        if h_text:
+            level = "##" if h.name == "h2" else ("###" if h.name == "h3" else "####")
+            # Prepend the page title to preserve vector search context across split chunks
+            h.replace_with(soup.new_string(f"\n\n{level} {page_title} - {h_text}\n\n"))
 
     # Format HTML Tables into .md tables for structured RAG context
     for table in soup.find_all("table"):
         rows = table.find_all("tr")
-        md_table = []
+        table_matrix = []
 
+        # Extract raw cells for each row
         for row in rows:
             cols = []
-
             for cell in row.find_all(["th", "td"]):
-                # Inplace formatting to achieve proper markdown tables
-
-                # List items
                 for li in cell.find_all("li"):
                     if not li.text.strip().startswith("•"):
                         li.insert_before("• ")
                     li.append(soup.new_string("\n"))
 
-                # Line break
                 for br in cell.find_all("br"):
                     br.replace_with("\n")
                 
                 cell_text = cell.get_text()
-
-                # Remove blank lines
                 lines = [line.strip() for line in cell_text.splitlines() if line.strip()]
                 clean_cell_text = " <br> ".join(lines).replace("|", "\\|")
                 cols.append(clean_cell_text)
                 
-            if cols and any(cols):  # Only append non-empty rows
-                md_table.append("| " + " | ".join(cols) + " |")
-        
-        if md_table:
-            # Add a Markdown header separator line after the first row
-            if len(md_table) > 1:
-                header_col_count = md_table[0].count("|") - 1
-                separator = "| " + " | ".join(["---"] * header_col_count) + " |"
-                md_table.insert(1, separator)
-            
-            table_markdown = "\n" + "\n".join(md_table) + "\n"
-            table.replace_with(soup.new_string(table_markdown))
+            if cols and any(cols):
+                table_matrix.append(cols)
+
+        if table_matrix:
+            md_table = ["| " + " | ".join(row) + " |" for row in table_matrix if row]
+
+            if md_table:
+                if len(md_table) > 1:
+                    header_col_count = md_table[0].count("|") - 1
+                    separator = "| " + " | ".join(["---"] * header_col_count) + " |"
+                    md_table.insert(1, separator)
+                
+                table_markdown = "\n" + "\n".join(md_table) + "\n"
+                table.replace_with(soup.new_string(table_markdown))
 
     # Output structured text with soup (soup!)    
     clean_text = soup.get_text(separator="\n", strip=True)
+    clean_text = re.sub(r'[\uE000-\uF8FF]', '', clean_text)
 
     clean_lines = [line for line in clean_text.splitlines() if line.strip()]
     formatted_content = "\n".join(clean_lines)
+    formatted_content = re.sub(r'\s+([,\.\?!])', r'\1', formatted_content)
     
     return {
         "page_id": page_id,
@@ -163,7 +237,7 @@ def get_single_page(title):
     }
 
 
-page_data = get_single_page("Hyperion")
+page_data = get_single_page("foxy")
 if page_data:
     print(f"[+] Title: {page_data['title']}")
     print(f"[+] Page ID: {page_data['page_id']}")
