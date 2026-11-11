@@ -1,0 +1,194 @@
+--- Debugging mtext instances for page: RNG_Meters ---
+
+[1] Raw HTML: <mtext>New Drop Rate</mtext>
+    Attributes: {}
+    Extracted Text: New Drop Rate
+--------------------------------------------------
+[2] Raw HTML: <mtext>Base Drop Rate</mtext>
+    Attributes: {}
+    Extracted Text: Base Drop Rate
+--------------------------------------------------
+[3] Raw HTML: <mtext>New Drop Rate</mtext>
+    Attributes: {}
+    Extracted Text: New Drop Rate
+--------------------------------------------------
+[4] Raw HTML: <mtext>Required </mtext>
+    Attributes: {}
+    Extracted Text: Required
+--------------------------------------------------
+[5] Raw HTML: <mtext>Slayer XP</mtext>
+    Attributes: {}
+    Extracted Text: Slayer XP
+--------------------------------------------------
+[6] Raw HTML: <mtext>Slayer Multiplier</mtext>
+    Attributes: {}
+    Extracted Text: Slayer Multiplier
+--------------------------------------------------
+[7] Raw HTML: <mtext>Slayer Multiplier</mtext>
+    Attributes: {}
+    Extracted Text: Slayer Multiplier
+--------------------------------------------------
+[8] Raw HTML: <mtext>for Vampire Slayer</mtext>
+    Attributes: {}
+    Extracted Text: for Vampire Slayer
+--------------------------------------------------
+[9] Raw HTML: <mtext>for all other Slayer types</mtext>
+    Attributes: {}
+    Extracted Text: for all other Slayer types
+--------------------------------------------------
+[10] Raw HTML: <mtext>Highest Base Percent Drop Rate</mtext>
+    Attributes: {}
+    Extracted Text: Highest Base Percent Drop Rate
+--------------------------------------------------
+[11] Raw HTML: <mtext>Percent Drop Rate </mtext>
+    Attributes: {}
+    Extracted Text: Percent Drop Rate
+--------------------------------------------------
+[12] Raw HTML: <mtext>for completed tier A</mtext>
+    Attributes: {}
+    Extracted Text: for completed tier A
+--------------------------------------------------
+[13] Raw HTML: <mtext>Percent Drop Rate </mtext>
+    Attributes: {}
+    Extracted Text: Percent Drop Rate
+--------------------------------------------------
+[14] Raw HTML: <mtext>for completed tier B</mtext>
+    Attributes: {}
+    Extracted Text: for completed tier B
+--------------------------------------------------
+[15] Raw HTML: <mtext>Percent Drop Rate </mtext>
+    Attributes: {}
+    Extracted Text: Percent Drop Rate
+--------------------------------------------------
+[16] Raw HTML: <mtext>for completed tier C</mtext>
+    Attributes: {}
+    Extracted Text: for completed tier C
+--------------------------------------------------
+[17] Raw HTML: <mtext>…</mtext>
+    Attributes: {}
+    Extracted Text: …
+--------------------------------------------------
+[18] Raw HTML: <mtext>Percent Drop Rate</mtext>
+    Attributes: {}
+    Extracted Text: Percent Drop Rate
+--------------------------------------------------
+[19] Raw HTML: <mtext>Highest Base Percent Drop Rate</mtext>
+    Attributes: {}
+    Extracted Text: Highest Base Percent Drop Rate
+--------------------------------------------------
+[20] Raw HTML: <mtext>Percent Drop Rate</mtext>
+    Attributes: {}
+    Extracted Text: Percent Drop Rate
+--------------------------------------------------
+[21] Raw HTML: <mtext> for completed tier X</mtext>
+    Attributes: {}
+    Extracted Text: for completed tier X
+--------------------------------------------------
+[22] Raw HTML: <mtext>if </mtext>
+    Attributes: {}
+    Extracted Text: if
+--------------------------------------------------
+[23] Raw HTML: <mtext>Token</mtext>
+    Attributes: {}
+    Extracted Text: Token
+--------------------------------------------------
+[24] Raw HTML: <mtext>if </mtext>
+    Attributes: {}
+    Extracted Text: if
+--------------------------------------------------
+[25] Raw HTML: <mtext>Main</mtext>
+    Attributes: {}
+    Extracted Text: Main
+--------------------------------------------------
+[26] Raw HTML: <mtext>if </mtext>
+    Attributes: {}
+    Extracted Text: if
+--------------------------------------------------
+[27] Raw HTML: <mtext>Extra</mtext>
+    Attributes: {}
+    Extracted Text: Extra
+--------------------------------------------------
+[28] Raw HTML: <mtext>Percent Drop Rate</mtext>
+    Attributes: {}
+    Extracted Text: Percent Drop Rate
+--------------------------------------------------
+[29] Raw HTML: <mtext>Item Weight</mtext>
+    Attributes: {}
+    Extracted Text: Item Weight
+--------------------------------------------------
+[30] Raw HTML: <mtext>New Weight</mtext>
+    Attributes: {}
+    Extracted Text: New Weight
+--------------------------------------------------
+[31] Raw HTML: <mtext>Item Weight</mtext>
+    Attributes: {}
+    Extracted Text: Item Weight
+--------------------------------------------------
+[32] Raw HTML: <mtext>New Weight</mtext>
+    Attributes: {}
+    Extracted Text: New Weight
+--------------------------------------------------
+[33] Raw HTML: <mtext>Item Weight</mtext>
+    Attributes: {}
+    Extracted Text: Item Weight
+--------------------------------------------------
+[34] Raw HTML: <mtext>New Weight</mtext>
+    Attributes: {}
+    Extracted Text: New Weight
+--------------------------------------------------
+[35] Raw HTML: <mtext>New Weight</mtext>
+    Attributes: {}
+    Extracted Text: New Weight
+--------------------------------------------------
+[36] Raw HTML: <mtext>New Weight</mtext>
+    Attributes: {}
+    Extracted Text: New Weight
+--------------------------------------------------
+[37] Raw HTML: <mtext>New Weight</mtext>
+    Attributes: {}
+    Extracted Text: New Weight
+--------------------------------------------------
+[38] Raw HTML: <mtext>New Weight</mtext>
+    Attributes: {}
+    Extracted Text: New Weight
+--------------------------------------------------
+[39] Raw HTML: <mtext>Required </mtext>
+    Attributes: {}
+    Extracted Text: Required
+--------------------------------------------------
+[40] Raw HTML: <mtext>Dungeon Score</mtext>
+    Attributes: {}
+    Extracted Text: Dungeon Score
+--------------------------------------------------
+[41] Raw HTML: <mtext>Required </mtext>
+    Attributes: {}
+    Extracted Text: Required
+--------------------------------------------------
+[42] Raw HTML: <mtext>Dungeon Score</mtext>
+    Attributes: {}
+    Extracted Text: Dungeon Score
+--------------------------------------------------
+[43] Raw HTML: <mtext>New Weight</mtext>
+    Attributes: {}
+    Extracted Text: New Weight
+--------------------------------------------------
+[44] Raw HTML: <mtext>Item Weight</mtext>
+    Attributes: {}
+    Extracted Text: Item Weight
+--------------------------------------------------
+[45] Raw HTML: <mtext>New Weight</mtext>
+    Attributes: {}
+    Extracted Text: New Weight
+--------------------------------------------------
+[46] Raw HTML: <mtext>Item Weight</mtext>
+    Attributes: {}
+    Extracted Text: Item Weight
+--------------------------------------------------
+[47] Raw HTML: <mtext>New Weight</mtext>
+    Attributes: {}
+    Extracted Text: New Weight
+--------------------------------------------------
+[48] Raw HTML: <mtext>Item Weight</mtext>
+    Attributes: {}
+    Extracted Text: Item Weight
+--------------------------------------------------

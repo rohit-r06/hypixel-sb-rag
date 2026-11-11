@@ -6,7 +6,7 @@ Purpose:
 - Format and clean data so that it is ready to be chunked
 """
 import re
-import sqlite3
+import unicodedata
 from curl_cffi import requests
 from bs4 import BeautifulSoup
 
@@ -14,17 +14,7 @@ API_URL = "https://hypixelskyblock.minecraft.wiki/api.php"
 HEADERS = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     }
-DB_PATH = "hypixel_cache.db"
-CHROMA_PATH = "./chroma_db"
 
-# SQLite
-def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute('''CREATE TABLE IF NOT EXISTS page_cache
-                 (page_id INTEGER PRIMARY KEY, revid INTEGER, title TEXT)''')
-    conn.commit()
-    return conn
 
 # Test for making a single page
 def get_single_page(title):
@@ -74,10 +64,20 @@ def get_single_page(title):
         "#catlinks", ".printfooter", ".mw-authority-control",
         ".navbox", ".navbox-container", ".navbox-inner", ".navbox-subgroup",
         "table.navbox", "div.navbox", ".navbox-styles",
-        "sup", "abbr", ".inline-template", ".noprint"
+        "sup", "abbr", ".inline-template", ".noprint",
+        ".hatnote", ".mcui", ".mcui-Chest", ".tabber", ".tabber-container"
     ]
     for element in soup.select(", ".join(unwanted_selectors)):
         element.decompose()
+
+    # Approximation to remove sections where we have outdated data
+    maintenance_keywords = ["outdated", "reworked", "under construction", "needs to be updated", "stub"]
+    box_selectors = [".darkmsgbox", ".msgbox", ".ambox", ".notice", ".warning"]
+    
+    for box in soup.select(", ".join(box_selectors)):
+        box_text = box.get_text().lower()
+        if any(keyword in box_text for keyword in maintenance_keywords):
+            box.decompose()
 
     # Strip dynamic API elements completely (images, real-time market data, etc.)
     dynamic_price_selectors = [
@@ -91,26 +91,126 @@ def get_single_page(title):
     for dynamic_el in soup.select(", ".join(dynamic_price_selectors)):
         dynamic_el.decompose()
 
-    # Strip out History, Trivia and Navigation sections (more noise reduction)
-        unwanted_sections = {"history", "trivia", "navigation", "references", "gallery", "external links", "dialogue"}
+    # Parse MediaWiki Math containers first to utilize LaTeX annotations when available
+    for math_el in soup.select(".mwe-math-element, math, .mwe-math-fallback-image-inline"):
+        tex_annotation = math_el.select_one("annotation[encoding*='tex']")
+        raw_tex = tex_annotation.get_text() if tex_annotation else math_el.get("alt", "")
         
-        for heading in soup.find_all(["h2", "h3"]):
-            heading_id = heading.get("id", "").lower()
-            heading_text = heading.get_text(strip=True).lower()
+        if raw_tex:
+            tex = raw_tex
             
-            if any(sec in heading_id or sec in heading_text for sec in unwanted_sections):
-                target_node = heading.parent if heading.parent and "mw-heading" in heading.parent.get("class", []) else heading
-                curr = target_node.next_sibling
+            # 1. Standardize text blocks \text{...} -> ...
+            tex = re.sub(r"\\text\{([^}]+)\}", r"\1", tex)
+            tex = re.sub(r"\\mathbf\{([^}]+)\}", r"\1", tex)
+            
+            # 2. Convert fractions \frac{num}{den} -> (num / den)
+            while r"\frac" in tex:
+                tex = re.sub(r"\\frac\{([^}]+)\}\{([^}]+)\}", r"(\1 / \2)", tex)
+            
+            # 3. Format summations \sum_{sub} -> ∑_{sub}
+            tex = re.sub(r"\\sum_\{([^}]+)\}", r"∑_{\1}", tex)
+            tex = re.sub(r"\\sum_([a-zA-Z0-9]+)", r"∑_{\1}", tex)
+            
+            # 4. Format piecewise functions \begin{cases} ... \end{cases}
+            if r"\begin{cases}" in tex:
+                tex = tex.replace(r"\begin{cases}", "").replace(r"\end{cases}", "")
+                cases = tex.split(r"\\")
+                formatted_cases = []
+                for case in cases:
+                    if r"\text" in case or "if" in case or "&" in case:
+                        parts = case.split("&")
+                        if len(parts) >= 2:
+                            val = parts[0].strip()
+                            cond = parts[1].replace(r"\text{", "").replace("}", "").strip()
+                            formatted_cases.append(f"• {val} : {cond}")
+                        else:
+                            formatted_cases.append(f"• {case.strip()}")
+                    else:
+                        formatted_cases.append(case.strip())
+                tex = "\n  " + "\n  ".join(formatted_cases)
+            
+            # 5. Clean up operators and symbols
+            tex = tex.replace(r"\times", " × ").replace(r"\min", "min").replace(r"\max", "max")
+            tex = tex.replace(r"\quad", " ").replace(r"\,", " ").replace(r"\;", " ")
+            clean_math = " ".join(tex.split())
+            
+            math_el.replace_with(soup.new_string(f" {clean_math} "))
+
+    # Fallback MathML processing for unannotated MathML tags
+    # Fraction parsing
+    for frac in soup.find_all("mfrac"):
+        children = [child for child in frac.children if getattr(child, "name", None) is not None or str(child).strip()]
+        if len(children) >= 2:
+            num = " ".join(children[0].get_text().split())
+            den = " ".join(children[1].get_text().split())
+            frac.replace_with(soup.new_string(f"({num} / {den})"))
+
+    # Superscript parsing
+    for mover in soup.find_all(["mover", "msup"]):
+        children = [c for c in mover.children if getattr(c, "name", None) is not None or str(c).strip()]
+        if len(children) >= 2:
+            base = " ".join(children[0].get_text().split())
+            exp = " ".join(children[1].get_text().split())
+            mover.replace_with(soup.new_string(f"{base}^{{{exp}}}"))
+
+    # Reformat mathematical text
+    for mtext in soup.find_all("mtext"):
+        plain_text = mtext.get_text(strip=True)
+        mtext.replace_with(soup.new_string(f" {plain_text} "))
+
+    # Subscript/Underscript parsing
+    for munder in soup.find_all(["munder", "msub"]):
+        mo_el = munder.find("mo")
+        
+        if mo_el and ("∑" in mo_el.get_text() or "\u2211" in mo_el.get_text()):
+            mo_el.extract()  # Extract the sigma operator node to leave only the subscript payload
+            
+            # Extract text and convert Mathematical Unicode characters (e.g. 𝐓𝐨𝐤𝐞𝐧 -> Token)
+            raw_sub = " ".join(munder.get_text().split())
+            clean_sub = unicodedata.normalize('NFKD', raw_sub)
+            
+            # Format directly as ∑_(subscript)
+            munder.replace_with(soup.new_string(f" ∑_({clean_sub}) "))
+        elif mo_el:
+            base = mo_el.get_text(strip=True)
+            mo_el.extract()
+            raw_sub = " ".join(munder.get_text().split())
+            clean_sub = unicodedata.normalise('NFKD', raw_sub)
+            munder.replace_with(soup.new_string(f" {base}_{{{clean_sub}}} "))
+        else:
+            children = [c for c in munder.children if getattr(c, "name", None) is not None or str(c).strip()]
+            if len(children) >= 2:
+                base = children[0].get_text(strip=True)
+                sub = " ".join(children[1].get_text().split())
+                munder.replace_with(soup.new_string(f" {base}_{{{sub}}} "))
+
+    # Process MathML tables/cases (piecewise functions) into structured lines
+    for mtr in soup.find_all("mtr"):
+        mtd_texts = [" ".join(mtd.get_text().split()) for mtd in mtr.find_all("mtd") if mtd.get_text().strip()]
+        if mtd_texts:
+            mtr.replace_with(soup.new_string("\n  • " + " : ".join(mtd_texts)))
+
+    # Strip out History, Trivia and Navigation sections (more noise reduction)
+    unwanted_sections = {"history", "trivia", "navigation", "references", 
+                            "gallery", "external links", "dialogue", "profit tables", "interface", "items"}
     
-                while curr:
-                    next_node = curr.next_sibling
-                    if curr.name in ["h2", "h3"] or (getattr(curr, "name", None) == "div" and "mw-heading" in curr.get("class", [])):
-                        break
-                    if hasattr(curr, "decompose"):
-                        curr.decompose()
-                    curr = next_node
-                    
-                target_node.decompose()
+    for heading in soup.find_all(["h2", "h3"]):
+        heading_id = heading.get("id", "").lower()
+        heading_text = heading.get_text(strip=True).lower()
+        
+        if any(sec in heading_id or sec in heading_text for sec in unwanted_sections):
+            target_node = heading.parent if heading.parent and "mw-heading" in heading.parent.get("class", []) else heading
+            curr = target_node.next_sibling
+
+            while curr:
+                next_node = curr.next_sibling
+                if curr.name in ["h2", "h3"] or (getattr(curr, "name", None) == "div" and "mw-heading" in curr.get("class", [])):
+                    break
+                if hasattr(curr, "decompose"):
+                    curr.decompose()
+                curr = next_node
+                
+            target_node.decompose()
 
     # Process Infoboxes into explicit key-value strings before general section processing
     infoboxes = soup.select(".portable-infobox, table.infobox, .infobox, .info-wrapper, .item-box, [class*='infobox']")
@@ -237,7 +337,7 @@ def get_single_page(title):
     }
 
 
-page_data = get_single_page("foxy")
+page_data = get_single_page("RNG_Meters")
 if page_data:
     print(f"[+] Title: {page_data['title']}")
     print(f"[+] Page ID: {page_data['page_id']}")
