@@ -103,9 +103,9 @@ def get_single_page(title):
             tex = re.sub(r"\\text\{([^}]+)\}", r"\1", tex)
             tex = re.sub(r"\\mathbf\{([^}]+)\}", r"\1", tex)
             
-            # 2. Convert fractions \frac{num}{den} -> (num / den)
+            # 2. Convert fractions \frac{num}{den} -> ({num} / {den})
             while r"\frac" in tex:
-                tex = re.sub(r"\\frac\{([^}]+)\}\{([^}]+)\}", r"(\1 / \2)", tex)
+                tex = re.sub(r"\\frac\{([^}]+)\}\{([^}]+)\}", r"({\1} / {\2})", tex)
             
             # 3. Format summations \sum_{sub} -> ∑_{sub}
             tex = re.sub(r"\\sum_\{([^}]+)\}", r"∑_{\1}", tex)
@@ -136,46 +136,38 @@ def get_single_page(title):
             
             math_el.replace_with(soup.new_string(f" {clean_math} "))
 
-    # Fallback MathML processing for unannotated MathML tags
-    # Fraction parsing
-    for frac in soup.find_all("mfrac"):
-        children = [child for child in frac.children if getattr(child, "name", None) is not None or str(child).strip()]
-        if len(children) >= 2:
-            num = " ".join(children[0].get_text().split())
-            den = " ".join(children[1].get_text().split())
-            frac.replace_with(soup.new_string(f"({num} / {den})"))
+    # Fallback MathML processing for unannotated MathML tags (inner elements first)
+    # Reformat mathematical text
+    for mtext in soup.find_all("mtext"):
+        plain_text = mtext.get_text(strip=True)
+        mtext.replace_with(soup.new_string(f" {plain_text} "))
 
     # Superscript parsing
-    for mover in soup.find_all(["mover", "msup"]):
+    for mover in reversed(soup.find_all(["mover", "msup"])):
         children = [c for c in mover.children if getattr(c, "name", None) is not None or str(c).strip()]
         if len(children) >= 2:
             base = " ".join(children[0].get_text().split())
             exp = " ".join(children[1].get_text().split())
             mover.replace_with(soup.new_string(f"{base}^{{{exp}}}"))
 
-    # Reformat mathematical text
-    for mtext in soup.find_all("mtext"):
-        plain_text = mtext.get_text(strip=True)
-        mtext.replace_with(soup.new_string(f" {plain_text} "))
-
     # Subscript/Underscript parsing
-    for munder in soup.find_all(["munder", "msub"]):
-        mo_el = munder.find("mo")
+    for munder in reversed(soup.find_all(["munder", "msub"])):
+        mo_el = munder.find("mo", recursive=False)
         
-        if mo_el and ("∑" in mo_el.get_text() or "\u2211" in mo_el.get_text()):
+        if mo_el and any(sym in mo_el.get_text() for sym in ("∑", "Σ", "\u2211", "\u03A3")):
             mo_el.extract()  # Extract the sigma operator node to leave only the subscript payload
             
             # Extract text and convert Mathematical Unicode characters (e.g. 𝐓𝐨𝐤𝐞𝐧 -> Token)
             raw_sub = " ".join(munder.get_text().split())
             clean_sub = unicodedata.normalize('NFKD', raw_sub)
             
-            # Format directly as ∑_(subscript)
-            munder.replace_with(soup.new_string(f" ∑_({clean_sub}) "))
+            # Format directly as ∑_{subscript}
+            munder.replace_with(soup.new_string(f" ∑_{{{clean_sub}}} "))
         elif mo_el:
             base = mo_el.get_text(strip=True)
             mo_el.extract()
             raw_sub = " ".join(munder.get_text().split())
-            clean_sub = unicodedata.normalise('NFKD', raw_sub)
+            clean_sub = unicodedata.normalize('NFKD', raw_sub)
             munder.replace_with(soup.new_string(f" {base}_{{{clean_sub}}} "))
         else:
             children = [c for c in munder.children if getattr(c, "name", None) is not None or str(c).strip()]
@@ -183,6 +175,14 @@ def get_single_page(title):
                 base = children[0].get_text(strip=True)
                 sub = " ".join(children[1].get_text().split())
                 munder.replace_with(soup.new_string(f" {base}_{{{sub}}} "))
+
+    # Fraction parsing (run after inner subscripts/superscripts are formatted)
+    for frac in reversed(soup.find_all("mfrac")):
+        children = [child for child in frac.children if getattr(child, "name", None) is not None or str(child).strip()]
+        if len(children) >= 2:
+            num = " ".join(children[0].get_text().split())
+            den = " ".join(children[1].get_text().split())
+            frac.replace_with(soup.new_string(f"({{{num}}} / {{{den}}})"))
 
     # Process MathML tables/cases (piecewise functions) into structured lines
     for mtr in soup.find_all("mtr"):
@@ -287,11 +287,24 @@ def get_single_page(title):
     for table in soup.find_all("table"):
         rows = table.find_all("tr")
         table_matrix = []
+        active_spans = {}  # Tracks (row_idx, col_idx) -> cell_text for active rowspan/colspan cells
 
-        # Extract raw cells for each row
-        for row in rows:
+        # Extract raw cells and expand rowspan/colspan across rows and columns
+        for r_idx, row in enumerate(rows):
             cols = []
-            for cell in row.find_all(["th", "td"]):
+            c_idx = 0
+
+            def fill_active_spans():
+                nonlocal c_idx
+                while (r_idx, c_idx) in active_spans:
+                    cols.append(active_spans.pop((r_idx, c_idx)))
+                    c_idx += 1
+
+            fill_active_spans()
+
+            for cell in row.find_all(["th", "td"], recursive=False):
+                fill_active_spans()
+
                 for li in cell.find_all("li"):
                     if not li.text.strip().startswith("•"):
                         li.insert_before("• ")
@@ -299,22 +312,36 @@ def get_single_page(title):
 
                 for br in cell.find_all("br"):
                     br.replace_with("\n")
-                
+
                 cell_text = cell.get_text()
                 lines = [line.strip() for line in cell_text.splitlines() if line.strip()]
                 clean_cell_text = " <br> ".join(lines).replace("|", "\\|")
-                cols.append(clean_cell_text)
-                
+
+                rowspan = int(cell.get("rowspan", 1) or 1)
+                colspan = int(cell.get("colspan", 1) or 1)
+
+                for dr in range(rowspan):
+                    for dc in range(colspan):
+                        if dr == 0:
+                            cols.append(clean_cell_text)
+                        else:
+                            active_spans[(r_idx + dr, c_idx + dc)] = clean_cell_text
+
+                c_idx += colspan
+
+            fill_active_spans()
+
             if cols and any(cols):
                 table_matrix.append(cols)
 
         if table_matrix:
-            md_table = ["| " + " | ".join(row) + " |" for row in table_matrix if row]
+            max_cols = max(len(row) for row in table_matrix)
+            normalized_matrix = [row + [""] * (max_cols - len(row)) for row in table_matrix]
+            md_table = ["| " + " | ".join(row) + " |" for row in normalized_matrix]
 
             if md_table:
                 if len(md_table) > 1:
-                    header_col_count = md_table[0].count("|") - 1
-                    separator = "| " + " | ".join(["---"] * header_col_count) + " |"
+                    separator = "| " + " | ".join(["---"] * max_cols) + " |"
                     md_table.insert(1, separator)
                 
                 table_markdown = "\n" + "\n".join(md_table) + "\n"
@@ -323,6 +350,13 @@ def get_single_page(title):
     # Output structured text with soup (soup!)    
     clean_text = soup.get_text(separator="\n", strip=True)
     clean_text = re.sub(r'[\uE000-\uF8FF]', '', clean_text)
+
+    # Clean up mathematical alphanumeric symbols
+    clean_text = re.sub(
+        r'[\U0001D400-\U0001D7FF]+',
+        lambda m: unicodedata.normalize('NFKC', m.group(0)),
+        clean_text
+    )
 
     clean_lines = [line for line in clean_text.splitlines() if line.strip()]
     formatted_content = "\n".join(clean_lines)
