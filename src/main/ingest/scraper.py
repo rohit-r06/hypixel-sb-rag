@@ -6,19 +6,23 @@ Purpose:
 - Cache raw HTML in SQLite before parsing
 - Format and clean data so that it is ready to be chunked
 """
+import logging
 import re
 import sqlite3
+import time
 import unicodedata
 from curl_cffi import requests
 from bs4 import BeautifulSoup
+from urllib.parse import quote, urlencode
 
 API_URL = "https://hypixelskyblock.minecraft.wiki/api.php"
 DB_PATH = "hypixel_cache.db"
+LOG_PATH = "potential_errors.log"
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
 
-
+# === DATABASE LEVEL ===
 def init_db(db_path=DB_PATH):
     with sqlite3.connect(db_path) as conn:
         conn.execute("""
@@ -123,6 +127,7 @@ def fetch_raw_page(title, db_path=DB_PATH, force_refresh=False):
     }
 
 
+# === INGESTION LEVEL ===
 def parse_raw_html(raw_page):
     page_id = raw_page["page_id"]
     page_title = raw_page["title"]
@@ -132,15 +137,16 @@ def parse_raw_html(raw_page):
     # Soup is a data parser/cleaner
     soup = BeautifulSoup(raw_html, "html.parser")
 
-    # Get rid of footer, UI element noise, editor tags, and citations
+    # Get rid of UI noise
     unwanted_selectors = [
         ".mw-editsection", ".toc", "style", "script", 
         ".reference", ".reflist", ".catlinks", ".vertical-navbox",
         "#catlinks", ".printfooter", ".mw-authority-control",
         ".navbox", ".navbox-container", ".navbox-inner", ".navbox-subgroup",
         "table.navbox", "div.navbox", ".navbox-styles",
-        "sup", "abbr", ".inline-template", ".noprint",
-        ".hatnote", ".mcui", ".mcui-Chest", ".tabber", ".tabber-container"
+        "sup", ".inline-template", ".noprint",
+        ".hatnote", ".mcui", ".mcui-Chest", ".tabbernav",
+        ".countdownbox", ".widgetbox"
     ]
     for element in soup.select(", ".join(unwanted_selectors)):
         element.decompose()
@@ -318,7 +324,7 @@ def parse_raw_html(raw_page):
                         kv_pairs.append(f"**{key}:** {val}")
                 elif val_el and not label_el:
                     val = val_el.get_text(" ", strip=True)
-                    if val and val != "???":
+                    if val and val != "???" and not val.endswith(":"):
                         kv_pairs.append(val)
 
         if kv_pairs:
@@ -327,8 +333,66 @@ def parse_raw_html(raw_page):
         else:
             box.decompose()
 
+    # Convert Minecraft dialogue and boxed callout sections into Markdown blockquotes
+    for dialogue_box in soup.select(".textsection-boxed, .mcdialogue"):
+        if not dialogue_box.parent:
+            continue
+
+        dialogue_lines = []
+        line_nodes = dialogue_box.select(".mcdialogue-line")
+
+        if line_nodes:
+            for line_el in line_nodes:
+                raw_line = re.sub(r'[\uE000-\uF8FF]', '', line_el.get_text())
+                clean_line = " ".join(raw_line.split())
+                clean_line = re.sub(r'\s+([,\.\?!])', r'\1', clean_line)
+                if clean_line:
+                    dialogue_lines.append(f"> {clean_line}")
+        else:
+            for raw_line in dialogue_box.get_text(separator="\n").splitlines():
+                clean_line = " ".join(re.sub(r'[\uE000-\uF8FF]', '', raw_line).split())
+                clean_line = re.sub(r'\s+([,\.\?!])', r'\1', clean_line)
+                if clean_line:
+                    dialogue_lines.append(f"> {clean_line}")
+
+        if dialogue_lines:
+            callout_md = "\n" + "\n".join(dialogue_lines) + "\n"
+            dialogue_box.replace_with(soup.new_string(callout_md))
+        else:
+            dialogue_box.decompose()
+
+    # Flatten tabber containers while preserving each tab's data-title as a subheading
+    for tab in reversed(soup.select(".tabbertab")):
+        tab_title = (tab.get("data-title") or tab.get("title") or "").strip()
+
+        # Check if the tab panel already contains a leading heading matching tab_title
+        first_heading = tab.find(["h2", "h3", "h4"])
+        has_matching_heading = (
+            first_heading is not None
+            and " ".join(first_heading.get_text().split()).lower() == tab_title.lower()
+        )
+
+        # Demote inner headings inside tabs so they stay nested beneath the tab header
+        insert_tab_header = bool(tab_title) and not has_matching_heading
+        if insert_tab_header:
+            for inner_h in tab.find_all(["h2", "h3", "h4"]):
+                inner_h.name = "h5"
+        else:
+            for inner_h in tab.find_all(["h2", "h3"]):
+                inner_h.name = "h4"
+
+        if insert_tab_header:
+            header_tag = soup.new_tag("h4")
+            header_tag.string = tab_title
+            tab.insert_before(header_tag)
+
+        tab.unwrap()
+
+    for tabber in soup.select(".tabber, .tabber-container"):
+        tabber.unwrap()
+
     # Unwrap inline formatting elements to unify text streams within paragraphs
-    inline_tags = ["a", "span", "b", "strong", "i", "em", "small", "code"]
+    inline_tags = ["a", "span", "b", "strong", "i", "em", "small", "code", "abbr"]
     for tag in soup.find_all(inline_tags):
         tag.unwrap()
 
@@ -352,10 +416,10 @@ def parse_raw_html(raw_page):
                 li.replace_with(soup.new_string(f"\n• {li_text}\n"))
 
     # Format remaining page headings cleanly into Markdown headers with the item title context
-    for h in soup.find_all(["h2", "h3", "h4"]):
+    for h in soup.find_all(["h2", "h3", "h4", "h5"]):
         h_text = " ".join(h.get_text().split())
         if h_text:
-            level = "##" if h.name == "h2" else ("###" if h.name == "h3" else "####")
+            level = "#" * int(h.name[1])
             # Prepend the page title to preserve vector search context across split chunks
             h.replace_with(soup.new_string(f"\n\n{level} {page_title} - {h_text}\n\n"))
 
@@ -442,16 +506,130 @@ def parse_raw_html(raw_page):
     formatted_content = re.sub(r'[\u200B-\u200D\uFEFF]', '', formatted_content)
     formatted_content = re.sub(r'[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]', ' ', formatted_content)
     formatted_content = re.sub(r'[ \t]{2,}', ' ', formatted_content)
+
+    encoded_title = quote(page_title.replace(" ", "_"), safe=":/()'")
+    api_query = urlencode({
+        "action": "parse",
+        "page": page_title,
+        "prop": "text|revid|pageid",
+        "format": "json",
+    })
+
+    if not formatted_content:
+        return None
     
     return {
         "page_id": page_id,
         "title": page_title,
         "revid": revid,
         "content": formatted_content,
-        "url": f"https://hypixelskyblock.minecraft.wiki/wiki/{page_title.replace(' ', '_')}"
+        "url": f"https://hypixelskyblock.minecraft.wiki/wiki/{encoded_title}",
+        "api_url": f"{API_URL}?{api_query}",
     }
 
+# If abnormalities with formatting occur, catch them here and address them
+def setup_error_logger(log_path=LOG_PATH):
+    logger = logging.getLogger("wiki_smoke_tests")
+    logger.setLevel(logging.WARNING)
+    if not logger.handlers:
+        handler = logging.FileHandler(log_path, mode="w", encoding="utf-8")
+        formatter = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+        handler.setFormatter(formatter)
+        logger.addHandler(handler)
+    return logger
 
+def run_smoke_tests(page_data, logger, max_line_chars=1200):
+    title = page_data["title"]
+    page_id = page_data["page_id"]
+    content = page_data["content"]
+    warnings = []
+
+    # 1. Empty or tiny total document output
+    if 0 < len(content) < 150:
+        warnings.append(f"TINY_OR_EMPTY_CONTENT (total_chars={len(content)})")
+
+    lines = content.splitlines()
+    prev_table_cols = None
+    empty_headers_stack = []
+    in_infobox = False
+
+    for idx, line in enumerate(lines, start=1):
+        stripped = line.strip()
+
+        # Track whether we are currently inside the Infobox Summary block
+        if stripped == "### Infobox Summary":
+            in_infobox = True
+        elif stripped.startswith("## "):
+            in_infobox = False
+
+        # 2. Detect Markdown headers with 0 characters / no content beneath them (ignoring Infobox subheaders)
+        header_match = re.match(r"^(#{1,6})\s+(.+)$", stripped)
+        if header_match:
+            level = len(header_match.group(1))
+            if not in_infobox:
+                if empty_headers_stack and level > empty_headers_stack[-1][1]:
+                    # A deeper child subheading satisfies parent container headings above it
+                    empty_headers_stack.clear()
+                else:
+                    while empty_headers_stack and empty_headers_stack[-1][1] >= level:
+                        h_line, _, h_text = empty_headers_stack.pop()
+                        warnings.append(f"EMPTY_HEADER (line {h_line}): '{h_text}'")
+                empty_headers_stack.append((idx, level, stripped))
+        elif stripped:
+            empty_headers_stack.clear()
+
+        # 3. Short line check applied strictly to raw prose lines (ignores headers, KV pairs, bullets, tables, callouts)
+        is_structural = (
+            stripped.startswith("#")
+            or stripped.startswith("**")
+            or stripped.startswith("•")
+            or stripped.startswith("|")
+            or stripped.startswith(">")
+        )
+        if not is_structural and 0 < len(stripped) < 10:
+            warnings.append(f"SHORT_PROSE_LINE (line {idx}, len={len(stripped)}): '{stripped}'")
+
+        # 4. Excessive single-line length (catches unsplit widgets/lists before chunking)
+        if len(stripped) > max_line_chars:
+            warnings.append(f"EXCESSIVE_LINE_LENGTH (line {idx}, len={len(stripped)} > {max_line_chars})")
+
+        # 5. Broken Markdown table column consistency
+        if stripped.startswith("|") and stripped.endswith("|"):
+            col_count = stripped.count("|") - 1
+            if prev_table_cols is not None and col_count != prev_table_cols:
+                warnings.append(f"BROKEN_MD_TABLE (line {idx}, expected {prev_table_cols} cols, got {col_count})")
+            prev_table_cols = col_count
+        else:
+            prev_table_cols = None
+
+    # Catch any empty headers left at the very end of the document
+    for h_line, _, h_text in empty_headers_stack:
+        warnings.append(f"EMPTY_HEADER (line {h_line}): '{h_text}'")
+
+    # 5. Leaked HTML markup (checks real HTML tag names, ignoring Minecraft placeholders like <visitor>)
+    html_tags = (
+        r"div|span|p|a|img|table|tr|td|th|thead|tbody|ul|ol|li|dl|dt|dd|"
+        r"h[1-6]|b|strong|i|em|u|s|small|sub|sup|code|pre|blockquote|hr|style|script|font|center"
+    )
+    leaked_html = re.findall(rf"</?(?:{html_tags})(?:\s[^>]*)?/?>", content, flags=re.IGNORECASE)
+    if leaked_html:
+        warnings.append(f"LEAKED_HTML ({len(leaked_html)} matches): {leaked_html[:3]}")
+
+    # 6. Leaked raw LaTeX commands or unnormalised Mathematical Unicode
+    leaked_latex = re.findall(r"\\(?:frac|sum|text|mathbf|begin|end|times|left|right)\b", content)
+    if leaked_latex:
+        warnings.append(f"LEAKED_LATEX ({len(leaked_latex)} matches): {leaked_latex[:3]}")
+
+    leaked_math_unicode = re.findall(r"[\U0001D400-\U0001D7FF]+", content)
+    if leaked_math_unicode:
+        warnings.append(f"LEAKED_MATH_UNICODE ({len(leaked_math_unicode)} matches): {leaked_math_unicode[:3]}")
+
+    for warning in warnings:
+        logger.warning(f"[{title} | ID:{page_id} {warning}")
+
+    return warnings
+
+# === API LEVEL ===
 def get_single_page(title, db_path=DB_PATH, force_refresh=False):
     raw_page = fetch_raw_page(title, db_path=db_path, force_refresh=force_refresh)
     if not raw_page:
@@ -459,12 +637,73 @@ def get_single_page(title, db_path=DB_PATH, force_refresh=False):
     return parse_raw_html(raw_page)
 
 
+def fetch_allpages_titles(limit=5):
+    session = requests.Session(impersonate="chrome120")
+    session.headers.update(HEADERS)
+
+    params = {
+        "action": "query",
+        "list": "allpages",
+        "apnamespace": 0,
+        "apfilterredir": "nonredirects",
+        "aplimit": limit,
+        "format": "json",
+    }
+
+    response = session.get(API_URL, params=params)
+    if response.status_code != 200:
+        print(f"[!] allpages HTTP Error {response.status_code}")
+        return []
+
+    data = response.json()
+    pages = data.get("query", {}).get("allpages", [])
+    return [page["title"] for page in pages]
+
+
+def get_batch_pages(limit=5, db_path=DB_PATH, force_refresh=False, delay=0.5):
+    logger = setup_error_logger()
+    titles = fetch_allpages_titles(limit=limit)
+    print(f"[*] Retrieved {len(titles)} titles via allpages: {titles}\n")
+
+    results = []
+    for title in titles:
+        was_cached = not force_refresh and get_cached_page(title, db_path=db_path) is not None
+        raw_page = fetch_raw_page(title, db_path=db_path, force_refresh=force_refresh)
+        if not raw_page:
+            logger.warning(f"[{title}] FETCH_FAILED")
+            continue
+
+        page_data = parse_raw_html(raw_page)
+        if not page_data:
+            print(f"[~] Skipped '{title}' (0 chars / image-only page)")
+            if not was_cached and delay > 0:
+                time.sleep(delay)
+            continue
+
+        warnings = run_smoke_tests(page_data, logger)
+        status = f"WARN ({len(warnings)} issues logged)" if warnings else "PASS"
+        print(
+            f"[+] {page_data['title']}"
+            f"| Chars: {len(page_data['content'])} | Smoke Test: {status}"
+        )
+        results.append(page_data)
+
+        if not was_cached and delay > 0:
+            time.sleep(delay)
+
+    return results
+
 if __name__ == "__main__":
-    page_data = get_single_page("Bazaar")
-    if page_data:
-        print(f"[+] Title: {page_data['title']}")
-        print(f"[+] Page ID: {page_data['page_id']}")
-        print(f"[+] Revision ID: {page_data['revid']}")
-        print(f"[+] Total Characters: {len(page_data['content'])}\n")
-        print("--- Extracted Clean Content ---")
-        print(page_data["content"])
+    batch_results = get_batch_pages(limit=20)
+
+    for idx, page in enumerate(batch_results, start=1):
+        print("\n" + "=" * 100)
+        print(
+            f"PAGE {idx}/{len(batch_results)}: {page['title']} "
+            f"(ID: {page['page_id']} | RevID: {page['revid']} | Chars: {len(page['content'])})\n"
+            f"Wiki URL : {page['url']}\n"
+            f"API URL  : {page['api_url']}"
+        )
+        print("=" * 100 + "\n")
+        print(page["content"])
+        print("\n" + "-" * 100 + "\n")

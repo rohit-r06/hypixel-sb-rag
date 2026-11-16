@@ -1,6 +1,6 @@
 # hypixel-sb-rag
 
-An end-to-end, fully local Retrieval-Augmented Generation (RAG) system engineered to crawl the Hypixel SkyBlock Wiki via the MediaWiki API, build a local vector database, and query a local LLM (Qwen 2.5) via Ollama—optimized for mid-range hardware (NVIDIA RTX 3060 6GB).
+An end-to-end, fully local Retrieval-Augmented Generation (RAG) system engineered to crawl the Hypixel SkyBlock Wiki via the MediaWiki API, build a local vector database, and query a local LLM (Qwen 2.5:3b) via Ollama—optimized for mid-range hardware (NVIDIA RTX 3060 6GB).
 
 ## Project Overview
 
