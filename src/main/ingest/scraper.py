@@ -3,21 +3,78 @@ Author: RR
 Python Version: 3.10.12
 Purpose: 
 - Ingest skyblock data through MediaWiki API
+- Cache raw HTML in SQLite before parsing
 - Format and clean data so that it is ready to be chunked
 """
 import re
+import sqlite3
 import unicodedata
 from curl_cffi import requests
 from bs4 import BeautifulSoup
 
 API_URL = "https://hypixelskyblock.minecraft.wiki/api.php"
+DB_PATH = "hypixel_cache.db"
 HEADERS = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-    }
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+}
 
 
-# Test for making a single page
-def get_single_page(title):
+def init_db(db_path=DB_PATH):
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS pages (
+                page_id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL,
+                revid INTEGER NOT NULL,
+                raw_html TEXT NOT NULL,
+                cached_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_pages_title ON pages (title)
+        """)
+
+
+def get_cached_page(title, db_path=DB_PATH):
+    init_db(db_path)
+    normalised_title = title.replace("_", " ")
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            """
+            SELECT page_id, title, revid, raw_html, cached_at
+            FROM pages
+            WHERE title = ? OR title = ?
+            """,
+            (title, normalised_title),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def save_raw_page(page_id, title, revid, raw_html, db_path=DB_PATH):
+    init_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO pages (page_id, title, revid, raw_html, cached_at)
+            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(page_id) DO UPDATE SET
+                title = excluded.title,
+                revid = excluded.revid,
+                raw_html = excluded.raw_html,
+                cached_at = CURRENT_TIMESTAMP
+            """,
+            (page_id, title, revid, raw_html),
+        )
+
+
+def fetch_raw_page(title, db_path=DB_PATH, force_refresh=False):
+    if not force_refresh:
+        cached = get_cached_page(title, db_path=db_path)
+        if cached:
+            print(f"[*] Loaded '{cached['title']}' (revid: {cached['revid']}) from {db_path}")
+            return cached
+
     session = requests.Session(impersonate="chrome120")
     session.headers.update(HEADERS)
 
@@ -51,9 +108,27 @@ def get_single_page(title):
 
     parse_info = data["parse"]
     page_id = parse_info["pageid"]
+    page_title = parse_info["title"]
     revid = parse_info["revid"]
     raw_html = parse_info["text"]["*"]
-    
+
+    save_raw_page(page_id, page_title, revid, raw_html, db_path=db_path)
+    print(f"[*] Cached '{page_title}' (revid: {revid}) to {db_path}")
+
+    return {
+        "page_id": page_id,
+        "title": page_title,
+        "revid": revid,
+        "raw_html": raw_html,
+    }
+
+
+def parse_raw_html(raw_page):
+    page_id = raw_page["page_id"]
+    page_title = raw_page["title"]
+    revid = raw_page["revid"]
+    raw_html = raw_page["raw_html"]
+
     # Soup is a data parser/cleaner
     soup = BeautifulSoup(raw_html, "html.parser")
 
@@ -191,8 +266,10 @@ def get_single_page(title):
             mtr.replace_with(soup.new_string("\n  • " + " : ".join(mtd_texts)))
 
     # Strip out History, Trivia and Navigation sections (more noise reduction)
-    unwanted_sections = {"history", "trivia", "navigation", "references", 
-                            "gallery", "external links", "dialogue", "profit tables", "interface", "items"}
+    unwanted_sections = {
+        "history", "trivia", "navigation", "references", 
+        "gallery", "external links", "dialogue", "profit tables", "interface", "items"
+    }
     
     for heading in soup.find_all(["h2", "h3"]):
         heading_id = heading.get("id", "").lower()
@@ -275,7 +352,6 @@ def get_single_page(title):
                 li.replace_with(soup.new_string(f"\n• {li_text}\n"))
 
     # Format remaining page headings cleanly into Markdown headers with the item title context
-    page_title = parse_info.get("title", title)
     for h in soup.find_all(["h2", "h3", "h4"]):
         h_text = " ".join(h.get_text().split())
         if h_text:
@@ -361,21 +437,34 @@ def get_single_page(title):
     clean_lines = [line for line in clean_text.splitlines() if line.strip()]
     formatted_content = "\n".join(clean_lines)
     formatted_content = re.sub(r'\s+([,\.\?!])', r'\1', formatted_content)
+
+    # Final pass: normalise Unicode spaces, strip zero-width chars, and collapse duplicate spaces
+    formatted_content = re.sub(r'[\u200B-\u200D\uFEFF]', '', formatted_content)
+    formatted_content = re.sub(r'[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]', ' ', formatted_content)
+    formatted_content = re.sub(r'[ \t]{2,}', ' ', formatted_content)
     
     return {
         "page_id": page_id,
-        "title": parse_info["title"],
+        "title": page_title,
         "revid": revid,
         "content": formatted_content,
-        "url": f"https://hypixelskyblock.minecraft.wiki/wiki/{title.replace(' ', '_')}"
+        "url": f"https://hypixelskyblock.minecraft.wiki/wiki/{page_title.replace(' ', '_')}"
     }
 
 
-page_data = get_single_page("RNG_Meters")
-if page_data:
-    print(f"[+] Title: {page_data['title']}")
-    print(f"[+] Page ID: {page_data['page_id']}")
-    print(f"[+] Revision ID: {page_data['revid']}")
-    print(f"[+] Total Characters: {len(page_data['content'])}\n")
-    print("--- Extracted Clean Content ---")
-    print(page_data["content"])
+def get_single_page(title, db_path=DB_PATH, force_refresh=False):
+    raw_page = fetch_raw_page(title, db_path=db_path, force_refresh=force_refresh)
+    if not raw_page:
+        return None
+    return parse_raw_html(raw_page)
+
+
+if __name__ == "__main__":
+    page_data = get_single_page("Bazaar")
+    if page_data:
+        print(f"[+] Title: {page_data['title']}")
+        print(f"[+] Page ID: {page_data['page_id']}")
+        print(f"[+] Revision ID: {page_data['revid']}")
+        print(f"[+] Total Characters: {len(page_data['content'])}\n")
+        print("--- Extracted Clean Content ---")
+        print(page_data["content"])
