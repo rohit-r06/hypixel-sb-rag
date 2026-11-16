@@ -72,15 +72,16 @@ def save_raw_page(page_id, title, revid, raw_html, db_path=DB_PATH):
         )
 
 
-def fetch_raw_page(title, db_path=DB_PATH, force_refresh=False):
+def fetch_raw_page(title, db_path=DB_PATH, force_refresh=False, session=None):
     if not force_refresh:
         cached = get_cached_page(title, db_path=db_path)
         if cached:
             print(f"[*] Loaded '{cached['title']}' (revid: {cached['revid']}) from {db_path}")
             return cached
 
-    session = requests.Session(impersonate="chrome120")
-    session.headers.update(HEADERS)
+    if session is None:
+        session = requests.Session(impersonate="chrome120")
+        session.headers.update(HEADERS)
 
     # API Request Parameters
     params = {
@@ -146,18 +147,44 @@ def parse_raw_html(raw_page):
         "table.navbox", "div.navbox", ".navbox-styles",
         "sup", ".inline-template", ".noprint",
         ".hatnote", ".mcui", ".mcui-Chest", ".tabbernav",
-        ".countdownbox", ".widgetbox"
+        ".countdownbox", ".widgetbox", "cite",
+        ".messagebox-image", ".desktop-hide"
     ]
     for element in soup.select(", ".join(unwanted_selectors)):
         element.decompose()
 
-    # Approximation to remove sections where we have outdated data
-    maintenance_keywords = ["outdated", "reworked", "under construction", "needs to be updated", "stub"]
-    box_selectors = [".darkmsgbox", ".msgbox", ".ambox", ".notice", ".warning"]
+    # Remove outdated/admin banners and format informational message boxes cleanly
+    maintenance_keywords = [
+        "outdated", "reworked", "under construction", "needs to be updated", "stub", "admin-only content"
+    ]
+    box_selectors = [".messagebox", ".darkmsgbox", ".msgbox", ".ambox", ".notice", ".warning"]
     
     for box in soup.select(", ".join(box_selectors)):
+        if not box.parent:
+            continue
         box_text = box.get_text().lower()
         if any(keyword in box_text for keyword in maintenance_keywords):
+            box.decompose()
+            continue
+
+        text_container = box.select_one(".messagebox-text, .msgbox-content") or box
+        for br in text_container.find_all("br"):
+            br.replace_with("\n")
+        for b_tag in text_container.find_all(["b", "strong"], limit=1):
+            b_text = " ".join(b_tag.get_text().split())
+            if b_text:
+                b_tag.replace_with(soup.new_string(f"**{b_text}**\n"))
+
+        box_lines = []
+        for raw_line in text_container.get_text(separator="\n").splitlines():
+            clean_line = " ".join(re.sub(r'[\uE000-\uF8FF]', '', raw_line).split())
+            clean_line = re.sub(r'\s+([,\.\?!])', r'\1', clean_line)
+            if clean_line:
+                box_lines.append(f"> {clean_line}")
+
+        if box_lines:
+            box.replace_with(soup.new_string("\n" + "\n".join(box_lines) + "\n"))
+        else:
             box.decompose()
 
     # Strip dynamic API elements completely (images, real-time market data, etc.)
@@ -402,6 +429,16 @@ def parse_raw_html(raw_page):
         if p_text:
             p.replace_with(soup.new_string(f"\n{p_text}\n"))
 
+    # Process <dt> definition terms outside tables as subheadings nested under the active section
+    for dt in soup.find_all("dt"):
+        if not dt.find_parent("table"):
+            dt_text = " ".join(dt.get_text().split())
+            if dt_text:
+                prev_h = dt.find_previous(["h2", "h3", "h4", "h5"])
+                prev_level = int(prev_h.name[1]) if prev_h else 3
+                level = "#" * min(prev_level + 1, 6)
+                dt.replace_with(soup.new_string(f"\n\n{level} {page_title} - {dt_text}\n\n"))
+
     # Process <dd> definition list items into clean single-line blocks
     for dd in soup.find_all("dd"):
         dd_text = " ".join(dd.get_text().split())
@@ -422,7 +459,6 @@ def parse_raw_html(raw_page):
             level = "#" * int(h.name[1])
             # Prepend the page title to preserve vector search context across split chunks
             h.replace_with(soup.new_string(f"\n\n{level} {page_title} - {h_text}\n\n"))
-
     # Format HTML Tables into .md tables for structured RAG context
     for table in soup.find_all("table"):
         rows = table.find_all("tr")
@@ -498,13 +534,13 @@ def parse_raw_html(raw_page):
         clean_text
     )
 
-    clean_lines = [line for line in clean_text.splitlines() if line.strip()]
+    # Strip zero-width & directional marks (e.g. &lrm; / \u200e), normalise Unicode spaces, and drop blank lines
+    clean_text = re.sub(r'[\u200B-\u200F\u202A-\u202E\uFEFF]', '', clean_text)
+    clean_text = re.sub(r'[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]', ' ', clean_text)
+    clean_lines = [line.strip() for line in clean_text.splitlines() if line.strip()]
+
     formatted_content = "\n".join(clean_lines)
     formatted_content = re.sub(r'\s+([,\.\?!])', r'\1', formatted_content)
-
-    # Final pass: normalise Unicode spaces, strip zero-width chars, and collapse duplicate spaces
-    formatted_content = re.sub(r'[\u200B-\u200D\uFEFF]', '', formatted_content)
-    formatted_content = re.sub(r'[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]', ' ', formatted_content)
     formatted_content = re.sub(r'[ \t]{2,}', ' ', formatted_content)
 
     encoded_title = quote(page_title.replace(" ", "_"), safe=":/()'")
@@ -538,7 +574,7 @@ def setup_error_logger(log_path=LOG_PATH):
         logger.addHandler(handler)
     return logger
 
-def run_smoke_tests(page_data, logger, max_line_chars=1200):
+def run_smoke_tests(page_data, logger, max_line_chars=1200, max_table_row_chars=3500):
     title = page_data["title"]
     page_id = page_data["page_id"]
     content = page_data["content"]
@@ -590,8 +626,10 @@ def run_smoke_tests(page_data, logger, max_line_chars=1200):
             warnings.append(f"SHORT_PROSE_LINE (line {idx}, len={len(stripped)}): '{stripped}'")
 
         # 4. Excessive single-line length (catches unsplit widgets/lists before chunking)
-        if len(stripped) > max_line_chars:
-            warnings.append(f"EXCESSIVE_LINE_LENGTH (line {idx}, len={len(stripped)} > {max_line_chars})")
+        is_table_row = stripped.startswith("|") and stripped.endswith("|")
+        line_limit = max_table_row_chars if is_table_row else max_line_chars
+        if len(stripped) > line_limit:
+            warnings.append(f"EXCESSIVE_LINE_LENGTH (line {idx}, len={len(stripped)} > {line_limit})")
 
         # 5. Broken Markdown table column consistency
         if stripped.startswith("|") and stripped.endswith("|"):
@@ -630,52 +668,91 @@ def run_smoke_tests(page_data, logger, max_line_chars=1200):
     return warnings
 
 # === API LEVEL ===
+IGNORED_TITLE_SUFFIXES = ("/collection_ui", "_collection_ui", "/collection ui", "/ui", "/alpha")
+
+def should_ignore_title(title):
+    lower_title = title.strip().lower()
+    if lower_title.endswith(IGNORED_TITLE_SUFFIXES):
+        return True
+    if re.search(r"\badmin\b", lower_title):
+        return True
+    return False
+
+
 def get_single_page(title, db_path=DB_PATH, force_refresh=False):
+    if should_ignore_title(title):
+        print(f"[~] Skipped '{title}' (ignored Admin/UI/Alpha page)")
+        return None
     raw_page = fetch_raw_page(title, db_path=db_path, force_refresh=force_refresh)
     if not raw_page:
         return None
     return parse_raw_html(raw_page)
 
 
-def fetch_allpages_titles(limit=5):
+def fetch_allpages_titles(limit=100, session=None):
+    if session is None:
+        session = requests.Session(impersonate="chrome120")
+        session.headers.update(HEADERS)
+
+    titles = []
+    apcontinue = None
+
+    while limit is None or len(titles) < limit:
+        batch_size = 500 if limit is None else min(500, limit - len(titles))
+        params = {
+            "action": "query",
+            "list": "allpages",
+            "apnamespace": 0,
+            "apfilterredir": "nonredirects",
+            "aplimit": batch_size,
+            "format": "json",
+        }
+        if apcontinue:
+            params["apcontinue"] = apcontinue
+
+        response = session.get(API_URL, params=params)
+        if response.status_code != 200:
+            print(f"[!] allpages HTTP Error {response.status_code}")
+            break
+
+        data = response.json()
+        pages = data.get("query", {}).get("allpages", [])
+        titles.extend(
+            page["title"]
+            for page in pages
+            if not should_ignore_title(page["title"])
+        )
+
+        apcontinue = data.get("continue", {}).get("apcontinue")
+        if not apcontinue:
+            break
+
+    return titles
+
+
+def get_batch_pages(limit=100, db_path=DB_PATH, force_refresh=False, delay=0.5):
+    logger = setup_error_logger()
     session = requests.Session(impersonate="chrome120")
     session.headers.update(HEADERS)
 
-    params = {
-        "action": "query",
-        "list": "allpages",
-        "apnamespace": 0,
-        "apfilterredir": "nonredirects",
-        "aplimit": limit,
-        "format": "json",
-    }
-
-    response = session.get(API_URL, params=params)
-    if response.status_code != 200:
-        print(f"[!] allpages HTTP Error {response.status_code}")
-        return []
-
-    data = response.json()
-    pages = data.get("query", {}).get("allpages", [])
-    return [page["title"] for page in pages]
-
-
-def get_batch_pages(limit=5, db_path=DB_PATH, force_refresh=False, delay=0.5):
-    logger = setup_error_logger()
-    titles = fetch_allpages_titles(limit=limit)
-    print(f"[*] Retrieved {len(titles)} titles via allpages: {titles}\n")
+    titles = fetch_allpages_titles(limit=limit, session=session)
+    print(f"[*] Retrieved {len(titles)} titles via allpages.\n")
 
     results = []
-    for title in titles:
+    for idx, title in enumerate(titles, start=1):
+        if should_ignore_title(title):
+            print(f"[~] ({idx}/{len(titles)}) Skipped '{title}' (ignored UI/Alpha page)")
+            continue
+
         was_cached = not force_refresh and get_cached_page(title, db_path=db_path) is not None
-        raw_page = fetch_raw_page(title, db_path=db_path, force_refresh=force_refresh)
+        raw_page = fetch_raw_page(title, db_path=db_path, force_refresh=force_refresh, session=session)
         if not raw_page:
             logger.warning(f"[{title}] FETCH_FAILED")
             continue
 
         page_data = parse_raw_html(raw_page)
         if not page_data:
-            print(f"[~] Skipped '{title}' (0 chars / image-only page)")
+            print(f"[~] ({idx}/{len(titles)}) Skipped '{title}' (0 chars / image-only page)")
             if not was_cached and delay > 0:
                 time.sleep(delay)
             continue
@@ -683,7 +760,7 @@ def get_batch_pages(limit=5, db_path=DB_PATH, force_refresh=False, delay=0.5):
         warnings = run_smoke_tests(page_data, logger)
         status = f"WARN ({len(warnings)} issues logged)" if warnings else "PASS"
         print(
-            f"[+] {page_data['title']}"
+            f"[+] ({idx}/{len(titles)}) {page_data['title']} "
             f"| Chars: {len(page_data['content'])} | Smoke Test: {status}"
         )
         results.append(page_data)
@@ -694,16 +771,7 @@ def get_batch_pages(limit=5, db_path=DB_PATH, force_refresh=False, delay=0.5):
     return results
 
 if __name__ == "__main__":
-    batch_results = get_batch_pages(limit=20)
-
-    for idx, page in enumerate(batch_results, start=1):
-        print("\n" + "=" * 100)
-        print(
-            f"PAGE {idx}/{len(batch_results)}: {page['title']} "
-            f"(ID: {page['page_id']} | RevID: {page['revid']} | Chars: {len(page['content'])})\n"
-            f"Wiki URL : {page['url']}\n"
-            f"API URL  : {page['api_url']}"
-        )
-        print("=" * 100 + "\n")
-        print(page["content"])
-        print("\n" + "-" * 100 + "\n")
+    batch_results = get_batch_pages(limit=150, delay=0.5)
+    print("\n" + "=" * 80)
+    print(f"BATCH COMPLETE: {len(batch_results)} valid pages parsed. Check '{LOG_PATH}' for any warnings.")
+    print("=" * 80)
