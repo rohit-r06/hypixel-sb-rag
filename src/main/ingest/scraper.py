@@ -129,7 +129,7 @@ def fetch_raw_page(title, db_path=DB_PATH, force_refresh=False, session=None):
 
 
 # === INGESTION LEVEL ===
-def parse_raw_html(raw_page):
+def parse_raw_html(raw_page, min_content_chars=150):
     page_id = raw_page["page_id"]
     page_title = raw_page["title"]
     revid = raw_page["revid"]
@@ -148,7 +148,11 @@ def parse_raw_html(raw_page):
         "sup", ".inline-template", ".noprint",
         ".hatnote", ".mcui", ".mcui-Chest", ".tabbernav",
         ".countdownbox", ".widgetbox", "cite",
-        ".messagebox-image", ".desktop-hide"
+        ".messagebox-image", ".desktop-hide",
+        ".transclude-links", ".hidden", "[style*='display:none']", "[style*='display: none']",
+        "form", ".calculator", ".jcConfig", ".jcOutput",
+        "[id$='CalcForm']", "[id$='CalcResult']",
+        ".mw-collapsible-toggle", ".table-vedbuttons", ".nomobile"
     ]
     for element in soup.select(", ".join(unwanted_selectors)):
         element.decompose()
@@ -167,16 +171,38 @@ def parse_raw_html(raw_page):
             box.decompose()
             continue
 
-        text_container = box.select_one(".messagebox-text, .msgbox-content") or box
+        text_container = box.select_one(".messagebox-text, .msgbox-content")
+        if text_container is None:
+            if box.name == "table":
+                cells = box.find_all(["td", "th"])
+                text_container = cells[-1] if cells else box
+            else:
+                text_container = box
+
         for br in text_container.find_all("br"):
             br.replace_with("\n")
-        for b_tag in text_container.find_all(["b", "strong"], limit=1):
-            b_text = " ".join(b_tag.get_text().split())
-            if b_text:
-                b_tag.replace_with(soup.new_string(f"**{b_text}**\n"))
+
+        # Promote a leading bold title only when followed by a newline/block boundary
+        first_bold = text_container.find(["b", "strong"])
+        if first_bold:
+            next_sib = first_bold.next_sibling
+            is_standalone_title = (
+                next_sib is None
+                or (isinstance(next_sib, str) and next_sib.startswith("\n"))
+            )
+            if is_standalone_title:
+                b_text = " ".join(first_bold.get_text().split())
+                if b_text:
+                    first_bold.replace_with(soup.new_string(f"**{b_text}**\n"))
+
+        # Insert explicit newlines only around real block boundaries, then extract without separator="\n"
+        # so adjacent unwrapped inline spans/italics stay on the same line
+        for block_tag in text_container.find_all(["p", "div", "li", "tr"]):
+            block_tag.insert_before("\n")
+            block_tag.insert_after("\n")
 
         box_lines = []
-        for raw_line in text_container.get_text(separator="\n").splitlines():
+        for raw_line in text_container.get_text().splitlines():
             clean_line = " ".join(re.sub(r'[\uE000-\uF8FF]', '', raw_line).split())
             clean_line = re.sub(r'\s+([,\.\?!])', r'\1', clean_line)
             if clean_line:
@@ -335,7 +361,9 @@ def parse_raw_html(raw_page):
             if "infobox-header" in node.get("class", []):
                 header_text = node.get_text(" ", strip=True)
                 # Ignore empty header placeholders left over from dynamic price removal
-                if header_text and not any(ph in header_text.lower() for ph in ["auction house prices", "bazaar"]):
+                if header_text and not any(ph in header_text.lower() for ph in ["auction house", "bazaar"]):
+                    if kv_pairs and kv_pairs[-1].startswith("\n#### "):
+                        kv_pairs.pop()
                     kv_pairs.append(f"\n#### {header_text}")
 
             # Extract row labels and values cleanly on a single line
@@ -445,12 +473,51 @@ def parse_raw_html(raw_page):
         if dd_text:
             dd.replace_with(soup.new_string(f"\n{dd_text}\n"))
 
-    # Process <li> elements outside tables into clean single-line bullet points
-    for li in soup.find_all("li"):
+    # Process <li> elements bottom-up so nested lists (e.g. Forging/Crafting trees) keep their hierarchy
+    for li in reversed(soup.find_all("li")):
         if not li.find_parent("table"):
-            li_text = " ".join(li.get_text().split())
-            if li_text:
-                li.replace_with(soup.new_string(f"\n• {li_text}\n"))
+            depth = max(0, len(li.find_parents(["ul", "ol"])) - 1)
+            indent = "  " * depth
+            lines = [line.strip() for line in li.get_text().splitlines() if line.strip()]
+            if lines:
+                own_text = " ".join(lines[0].split())
+                child_block = ("\n" + "\n".join(lines[1:])) if len(lines) > 1 else ""
+                li.replace_with(soup.new_string(f"\n{indent}• {own_text}{child_block}\n"))
+
+    # Drop empty headings left behind after stripping stub/maintenance banners or empty wiki sections
+    for level_num in (5, 4, 3, 2):
+        for h in list(soup.find_all(f"h{level_num}")):
+            if not h.parent:
+                continue
+            target_node = (
+                h.parent
+                if h.parent and "mw-heading" in h.parent.get("class", [])
+                else h
+            )
+            has_content = False
+            curr = target_node.next_sibling
+            while curr:
+                if isinstance(curr, str):
+                    if curr.strip():
+                        has_content = True
+                        break
+                elif getattr(curr, "name", None):
+                    heading_el = (
+                        curr
+                        if curr.name in ["h2", "h3", "h4", "h5"]
+                        else curr.find(["h2", "h3", "h4", "h5"])
+                        if "mw-heading" in curr.get("class", [])
+                        else None
+                    )
+                    if heading_el and int(heading_el.name[1]) <= level_num:
+                        break
+                    if curr.get_text(strip=True):
+                        has_content = True
+                        break
+                curr = curr.next_sibling
+
+            if not has_content:
+                target_node.decompose()
 
     # Format remaining page headings cleanly into Markdown headers with the item title context
     for h in soup.find_all(["h2", "h3", "h4", "h5"]):
@@ -459,6 +526,7 @@ def parse_raw_html(raw_page):
             level = "#" * int(h.name[1])
             # Prepend the page title to preserve vector search context across split chunks
             h.replace_with(soup.new_string(f"\n\n{level} {page_title} - {h_text}\n\n"))
+
     # Format HTML Tables into .md tables for structured RAG context
     for table in soup.find_all("table"):
         rows = table.find_all("tr")
@@ -513,13 +581,37 @@ def parse_raw_html(raw_page):
         if table_matrix:
             max_cols = max(len(row) for row in table_matrix)
             normalized_matrix = [row + [""] * (max_cols - len(row)) for row in table_matrix]
-            md_table = ["| " + " | ".join(row) + " |" for row in normalized_matrix]
 
-            if md_table:
+            # Identify rows that are uniform full-width colspan banners
+            banner_rows = {
+                r_idx
+                for r_idx, row in enumerate(normalized_matrix)
+                if len(set(row)) == 1 and row[0] != ""
+            }
+
+            # Drop columns that are empty across all non-banner rows (e.g. padded XP tables)
+            non_banner_indices = [i for i in range(len(normalized_matrix)) if i not in banner_rows]
+            check_indices = non_banner_indices if non_banner_indices else list(range(len(normalized_matrix)))
+            active_cols = [
+                c_idx
+                for c_idx in range(max_cols)
+                if any(normalized_matrix[r_idx][c_idx] != "" for r_idx in check_indices)
+            ]
+
+            if active_cols:
+                cleaned_matrix = []
+                for r_idx, row in enumerate(normalized_matrix):
+                    filtered_row = [row[c_idx] for c_idx in active_cols]
+                    if r_idx in banner_rows and len(filtered_row) > 1:
+                        filtered_row = [filtered_row[0]] + [""] * (len(filtered_row) - 1)
+                    cleaned_matrix.append(filtered_row)
+
+                col_count = len(active_cols)
+                md_table = ["| " + " | ".join(row) + " |" for row in cleaned_matrix]
                 if len(md_table) > 1:
-                    separator = "| " + " | ".join(["---"] * max_cols) + " |"
+                    separator = "| " + " | ".join(["---"] * col_count) + " |"
                     md_table.insert(1, separator)
-                
+
                 table_markdown = "\n" + "\n".join(md_table) + "\n"
                 table.replace_with(soup.new_string(table_markdown))
 
@@ -539,6 +631,21 @@ def parse_raw_html(raw_page):
     clean_text = re.sub(r'[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]', ' ', clean_text)
     clean_lines = [line.strip() for line in clean_text.splitlines() if line.strip()]
 
+    # Filter out stray short non-structural fragments (e.g. standalone 'LEGENDARY' badges)
+    ignored_exact_lines = {
+        "loading calculator...",
+        "if the calculator fails to load up, please report to an administrator.",
+    }
+    clean_lines = []
+    for raw_line in clean_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.lower() in ignored_exact_lines:
+            continue
+        is_structural = line.startswith(("#", "**", "•", "|", ">"))
+        if not is_structural and len(line) < 10:
+            continue
+        clean_lines.append(line)
+
     formatted_content = "\n".join(clean_lines)
     formatted_content = re.sub(r'\s+([,\.\?!])', r'\1', formatted_content)
     formatted_content = re.sub(r'[ \t]{2,}', ' ', formatted_content)
@@ -551,7 +658,7 @@ def parse_raw_html(raw_page):
         "format": "json",
     })
 
-    if not formatted_content:
+    if len(formatted_content) < min_content_chars:
         return None
     
     return {
@@ -579,10 +686,6 @@ def run_smoke_tests(page_data, logger, max_line_chars=1200, max_table_row_chars=
     page_id = page_data["page_id"]
     content = page_data["content"]
     warnings = []
-
-    # 1. Empty or tiny total document output
-    if 0 < len(content) < 150:
-        warnings.append(f"TINY_OR_EMPTY_CONTENT (total_chars={len(content)})")
 
     lines = content.splitlines()
     prev_table_cols = None
@@ -752,7 +855,7 @@ def get_batch_pages(limit=100, db_path=DB_PATH, force_refresh=False, delay=0.5):
 
         page_data = parse_raw_html(raw_page)
         if not page_data:
-            print(f"[~] ({idx}/{len(titles)}) Skipped '{title}' (0 chars / image-only page)")
+            print(f"[~] ({idx}/{len(titles)}) Skipped '{title}' (tiny / empty / template page)")
             if not was_cached and delay > 0:
                 time.sleep(delay)
             continue
