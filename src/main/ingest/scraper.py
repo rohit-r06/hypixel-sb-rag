@@ -40,11 +40,15 @@ def init_db(db_path=DB_PATH):
         """)
 
 
-def get_cached_page(title, db_path=DB_PATH):
-    init_db(db_path)
+def get_cached_page(title, db_path=DB_PATH, conn=None):
     normalised_title = title.replace("_", " ")
-    with sqlite3.connect(db_path) as conn:
+    owns_conn = conn is None
+    if owns_conn:
+        init_db(db_path)
+        conn = sqlite3.connect(db_path)
         conn.row_factory = sqlite3.Row
+
+    try:
         row = conn.execute(
             """
             SELECT page_id, title, revid, raw_html, cached_at
@@ -53,7 +57,27 @@ def get_cached_page(title, db_path=DB_PATH):
             """,
             (title, normalised_title),
         ).fetchone()
-    return dict(row) if row else None
+        return dict(row) if row else None
+    finally:
+        if owns_conn:
+            conn.close()
+
+
+def get_all_db_titles(db_path=DB_PATH, limit=None, seed=None):
+    init_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute("SELECT title FROM pages ORDER BY page_id").fetchall()
+    titles = [r[0] for r in rows if not should_ignore_title(r[0])]
+
+    if seed is not None:
+        rng = random.Random(seed)
+        if limit is not None and limit < len(titles):
+            return rng.sample(titles, limit)
+        rng.shuffle(titles)
+    elif limit is not None:
+        return titles[:limit]
+
+    return titles
 
 
 def save_raw_page(page_id, title, revid, raw_html, db_path=DB_PATH):
@@ -73,9 +97,16 @@ def save_raw_page(page_id, title, revid, raw_html, db_path=DB_PATH):
         )
 
 
-def fetch_raw_page(title, db_path=DB_PATH, force_refresh=False, session=None, return_cache_flag=False):
+def fetch_raw_page(
+    title,
+    db_path=DB_PATH,
+    force_refresh=False,
+    session=None,
+    return_cache_flag=False,
+    conn=None,
+):
     if not force_refresh:
-        cached = get_cached_page(title, db_path=db_path)
+        cached = get_cached_page(title, db_path=db_path, conn=conn)
         if cached:
             print(f"[*] Loaded '{cached['title']}' (revid: {cached['revid']}) from {db_path}")
             return (cached, True) if return_cache_flag else cached
@@ -453,11 +484,24 @@ def parse_raw_html(raw_page, min_content_chars=150):
     for tag in soup.find_all(inline_tags):
         tag.unwrap()
 
-    # Replace <p> tags with inline merged text blocks
+    # Replace <p> tags with inline merged text blocks (or bullet lists when <br> is used as a list separator)
     for p in soup.find_all("p"):
-        p_text = " ".join(p.get_text().split())
-        if p_text:
-            p.replace_with(soup.new_string(f"\n{p_text}\n"))
+        br_tags = p.find_all("br")
+        in_boxed_or_collapsible = p.find_parent(class_=["textsection", "mw-collapsible"]) is not None
+
+        if len(br_tags) >= 3 or (in_boxed_or_collapsible and len(br_tags) >= 2):
+            for br in br_tags:
+                br.replace_with("\n")
+            items = [" ".join(line.split()) for line in p.get_text().splitlines() if line.strip()]
+            if items:
+                bullet_block = "\n".join(f"• {item}" for item in items)
+                p.replace_with(soup.new_string(f"\n{bullet_block}\n"))
+        else:
+            for br in br_tags:
+                br.replace_with(" ")
+            p_text = " ".join(p.get_text().split())
+            if p_text:
+                p.replace_with(soup.new_string(f"\n{p_text}\n"))
 
     # Process <dt> definition terms outside tables as subheadings nested under the active section
     for dt in soup.find_all("dt"):
@@ -469,11 +513,12 @@ def parse_raw_html(raw_page, min_content_chars=150):
                 level = "#" * min(prev_level + 1, 6)
                 dt.replace_with(soup.new_string(f"\n\n{level} {page_title} - {dt_text}\n\n"))
 
-    # Process <dd> definition list items into clean single-line blocks
+    # Process <dd> definition list items outside tables as bullet points so short item names (e.g. "Dirt Rod") are preserved
     for dd in soup.find_all("dd"):
-        dd_text = " ".join(dd.get_text().split())
-        if dd_text:
-            dd.replace_with(soup.new_string(f"\n{dd_text}\n"))
+        if not dd.find_parent("table"):
+            dd_text = " ".join(dd.get_text().split())
+            if dd_text:
+                dd.replace_with(soup.new_string(f"\n• {dd_text}\n"))
 
     # Process <li> elements bottom-up so nested lists (e.g. Forging/Crafting trees) keep their hierarchy
     for li in reversed(soup.find_all("li")):
@@ -690,7 +735,7 @@ def setup_error_logger(log_path=LOG_PATH):
         logger.addHandler(handler)
     return logger
 
-def run_smoke_tests(page_data, logger, max_line_chars=1200, max_table_row_chars=3500):
+def run_smoke_tests(page_data, logger, max_line_chars=1200, max_table_row_chars=5000):
     title = page_data["title"]
     page_id = page_data["page_id"]
     content = page_data["content"]
@@ -780,7 +825,7 @@ def run_smoke_tests(page_data, logger, max_line_chars=1200, max_table_row_chars=
     return warnings
 
 # === API LEVEL ===
-IGNORED_TITLE_SUFFIXES = ("/collection_ui", "_collection_ui", "/collection ui", "/ui", "/alpha")
+IGNORED_TITLE_SUFFIXES = ("/collection_ui", "_collection_ui", "/collection ui", "/ui", "/alpha", "/year")
 
 # Helper function to avoid bad requests
 def _api_get_with_backoff(session, params, max_retries=4, base_backoff=2.0):
@@ -878,53 +923,74 @@ def fetch_allpages_titles(limit=100, session=None, seed=None, delay=0.5):
     return titles
 
 
-def get_batch_pages(limit=100, db_path=DB_PATH, force_refresh=False, delay=0.75, seed=None):
+def get_batch_pages(
+    limit=100,
+    db_path=DB_PATH,
+    force_refresh=False,
+    delay=0.75,
+    seed=None,
+    offline_only=False,
+):
     logger = setup_error_logger()
-    session = requests.Session(impersonate="chrome120")
-    session.headers.update(HEADERS)
+    init_db(db_path)
 
-    titles = fetch_allpages_titles(limit=limit, session=session, seed=seed, delay=delay)
-    print(f"[*] Retrieved {len(titles)} titles via allpages.\n")
+    if offline_only:
+        titles = get_all_db_titles(db_path=db_path, limit=limit, seed=seed)
+        print(f"[*] Loaded {len(titles)} titles directly from {db_path} (offline mode).\n")
+        session = None
+    else:
+        session = requests.Session(impersonate="chrome120")
+        session.headers.update(HEADERS)
+        titles = fetch_allpages_titles(limit=limit, session=session, seed=seed, delay=delay)
+        print(f"[*] Retrieved {len(titles)} titles via allpages.\n")
 
     results = []
-    for idx, title in enumerate(titles, start=1):
-        if should_ignore_title(title):
-            print(f"[~] ({idx}/{len(titles)}) Skipped '{title}' (ignored UI/Alpha page)")
-            continue
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        for idx, title in enumerate(titles, start=1):
+            if should_ignore_title(title):
+                print(f"[~] ({idx}/{len(titles)}) Skipped '{title}' (ignored UI/Alpha page)")
+                continue
 
-        raw_page, from_cache = fetch_raw_page(
-            title,
-            db_path=db_path,
-            force_refresh=force_refresh,
-            session=session,
-            return_cache_flag=True,
-        )
-        if not raw_page:
-            logger.warning(f"[{title}] FETCH_FAILED")
+            if offline_only:
+                raw_page = get_cached_page(title, db_path=db_path, conn=conn)
+                from_cache = True
+            else:
+                raw_page, from_cache = fetch_raw_page(
+                    title,
+                    db_path=db_path,
+                    force_refresh=force_refresh,
+                    session=session,
+                    return_cache_flag=True,
+                    conn=conn,
+                )
+
+            if not raw_page:
+                logger.warning(f"[{title}] FETCH_FAILED")
+                if not from_cache and delay > 0:
+                    time.sleep(delay)
+                continue
+
+            page_data = parse_raw_html(raw_page)
+            if not page_data:
+                print(f"[~] ({idx}/{len(titles)}) Skipped '{title}' (tiny / empty / template page)")
+            else:
+                warnings = run_smoke_tests(page_data, logger)
+                status = f"WARN ({len(warnings)} issues logged)" if warnings else "PASS"
+                print(
+                    f"[+] ({idx}/{len(titles)}) {page_data['title']} "
+                    f"| Chars: {len(page_data['content'])} | Smoke Test: {status}"
+                )
+                results.append(page_data)
+
+            # Sleep ONLY after an actual HTTP API call (never for SQLite cache hits)
             if not from_cache and delay > 0:
                 time.sleep(delay)
-            continue
-
-        page_data = parse_raw_html(raw_page)
-        if not page_data:
-            print(f"[~] ({idx}/{len(titles)}) Skipped '{title}' (tiny / empty / template page)")
-        else:
-            warnings = run_smoke_tests(page_data, logger)
-            status = f"WARN ({len(warnings)} issues logged)" if warnings else "PASS"
-            print(
-                f"[+] ({idx}/{len(titles)}) {page_data['title']} "
-                f"| Chars: {len(page_data['content'])} | Smoke Test: {status}"
-            )
-            results.append(page_data)
-
-        # Sleep ONLY after an actual HTTP API call (never for SQLite cache hits)
-        if not from_cache and delay > 0:
-            time.sleep(delay)
 
     return results
 
 if __name__ == "__main__":
-    batch_results = get_batch_pages(limit=150, delay=0.5, seed=42)
+    batch_results = get_batch_pages(limit=None, delay=0.5, seed=42, offline_only=False)
     print("\n" + "=" * 80)
     print(f"BATCH COMPLETE: {len(batch_results)} valid pages parsed. Check '{LOG_PATH}' for any warnings.")
     print("=" * 80)

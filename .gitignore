@@ -221,3 +221,6 @@ __marimo__/
 
 # SQLite Databases
 *.db
+
+# Debug files
+mtext_debug.txt
