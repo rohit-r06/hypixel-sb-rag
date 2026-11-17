@@ -7,6 +7,7 @@ Purpose:
 - Format and clean data so that it is ready to be chunked
 """
 import logging
+import random
 import re
 import sqlite3
 import time
@@ -72,12 +73,12 @@ def save_raw_page(page_id, title, revid, raw_html, db_path=DB_PATH):
         )
 
 
-def fetch_raw_page(title, db_path=DB_PATH, force_refresh=False, session=None):
+def fetch_raw_page(title, db_path=DB_PATH, force_refresh=False, session=None, return_cache_flag=False):
     if not force_refresh:
         cached = get_cached_page(title, db_path=db_path)
         if cached:
             print(f"[*] Loaded '{cached['title']}' (revid: {cached['revid']}) from {db_path}")
-            return cached
+            return (cached, True) if return_cache_flag else cached
 
     if session is None:
         session = requests.Session(impersonate="chrome120")
@@ -90,14 +91,14 @@ def fetch_raw_page(title, db_path=DB_PATH, force_refresh=False, session=None):
         "prop": "text|revid|pageid",
         "format": "json"
     }
-    
-    response = session.get(API_URL, params=params)
+
+    response = _api_get_with_backoff(session, params)
 
     # Debug
     if response.status_code != 200:
         print(f"[!] Parse HTTP Error {response.status_code} at URL: {response.url}")
         print(f"[!] Response content:\n{response.text[:500]}")
-        return None
+        return (None, False) if return_cache_flag else None
 
     # JSONify the data
     try:
@@ -105,11 +106,11 @@ def fetch_raw_page(title, db_path=DB_PATH, force_refresh=False, session=None):
     except requests.exceptions.JSONDecodeError:
         print(f"[!] Failed to decode JSON for page '{title}'.")
         print(f"[!] Server response preview:\n{response.text[:500]}")
-        return None
-    
+        return (None, False) if return_cache_flag else None
+
     if "error" in data:
         print(f"[!] API Error: {data['error'].get('info')}")
-        return None
+        return (None, False) if return_cache_flag else None
 
     parse_info = data["parse"]
     page_id = parse_info["pageid"]
@@ -120,12 +121,13 @@ def fetch_raw_page(title, db_path=DB_PATH, force_refresh=False, session=None):
     save_raw_page(page_id, page_title, revid, raw_html, db_path=db_path)
     print(f"[*] Cached '{page_title}' (revid: {revid}) to {db_path}")
 
-    return {
+    page_dict = {
         "page_id": page_id,
         "title": page_title,
         "revid": revid,
         "raw_html": raw_html,
     }
+    return (page_dict, False) if return_cache_flag else page_dict
 
 
 # === INGESTION LEVEL ===
@@ -484,7 +486,7 @@ def parse_raw_html(raw_page, min_content_chars=150):
                 child_block = ("\n" + "\n".join(lines[1:])) if len(lines) > 1 else ""
                 li.replace_with(soup.new_string(f"\n{indent}• {own_text}{child_block}\n"))
 
-    # Drop empty headings left behind after stripping stub/maintenance banners or empty wiki sections
+    # Drop empty headings left behind after stripping stub/maintenance banners or empty tab panels
     for level_num in (5, 4, 3, 2):
         for h in list(soup.find_all(f"h{level_num}")):
             if not h.parent:
@@ -494,27 +496,21 @@ def parse_raw_html(raw_page, min_content_chars=150):
                 if h.parent and "mw-heading" in h.parent.get("class", [])
                 else h
             )
+            heading_subtree = set(target_node.descendants)
             has_content = False
-            curr = target_node.next_sibling
-            while curr:
-                if isinstance(curr, str):
-                    if curr.strip():
-                        has_content = True
+
+            for el in target_node.next_elements:
+                if el in heading_subtree:
+                    continue
+                if getattr(el, "name", None) in ("h2", "h3", "h4", "h5"):
+                    if int(el.name[1]) <= level_num:
                         break
-                elif getattr(curr, "name", None):
-                    heading_el = (
-                        curr
-                        if curr.name in ["h2", "h3", "h4", "h5"]
-                        else curr.find(["h2", "h3", "h4", "h5"])
-                        if "mw-heading" in curr.get("class", [])
-                        else None
-                    )
-                    if heading_el and int(heading_el.name[1]) <= level_num:
+                elif isinstance(el, str) and el.strip():
+                    parent_h = el.find_parent(["h2", "h3", "h4", "h5"])
+                    if parent_h and int(parent_h.name[1]) <= level_num:
                         break
-                    if curr.get_text(strip=True):
-                        has_content = True
-                        break
-                curr = curr.next_sibling
+                    has_content = True
+                    break
 
             if not has_content:
                 target_node.decompose()
@@ -548,6 +544,13 @@ def parse_raw_html(raw_page, min_content_chars=150):
 
             for cell in row.find_all(["th", "td"], recursive=False):
                 fill_active_spans()
+
+                # Strip collapsible/recursive raw-material trees inside recipe cells while keeping direct ingredients
+                for collapsible in cell.select(".mw-collapsible-content"):
+                    collapsible.decompose()
+                for nested_list in cell.select("ul ul, ol ol"):
+                    if len(nested_list.find_all("li")) > 10:
+                        nested_list.decompose()
 
                 for li in cell.find_all("li"):
                     if not li.text.strip().startswith("•"):
@@ -612,11 +615,11 @@ def parse_raw_html(raw_page, min_content_chars=150):
                     separator = "| " + " | ".join(["---"] * col_count) + " |"
                     md_table.insert(1, separator)
 
-                table_markdown = "\n" + "\n".join(md_table) + "\n"
+                table_markdown = "\n\n" + "\n".join(md_table) + "\n\n"
                 table.replace_with(soup.new_string(table_markdown))
 
     # Output structured text with soup (soup!)    
-    clean_text = soup.get_text(separator="\n", strip=True)
+    clean_text = soup.get_text(separator="\n")
     clean_text = re.sub(r'[\uE000-\uF8FF]', '', clean_text)
 
     # Clean up mathematical alphanumeric symbols
@@ -626,12 +629,11 @@ def parse_raw_html(raw_page, min_content_chars=150):
         clean_text
     )
 
-    # Strip zero-width & directional marks (e.g. &lrm; / \u200e), normalise Unicode spaces, and drop blank lines
+    # Strip zero-width & directional marks (e.g. &lrm; / \u200e) and normalise Unicode spaces
     clean_text = re.sub(r'[\u200B-\u200F\u202A-\u202E\uFEFF]', '', clean_text)
     clean_text = re.sub(r'[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]', ' ', clean_text)
-    clean_lines = [line.strip() for line in clean_text.splitlines() if line.strip()]
 
-    # Filter out stray short non-structural fragments (e.g. standalone 'LEGENDARY' badges)
+    # Filter out stray short non-structural fragments while preserving blank lines between tables
     ignored_exact_lines = {
         "loading calculator...",
         "if the calculator fails to load up, please report to an administrator.",
@@ -639,12 +641,19 @@ def parse_raw_html(raw_page, min_content_chars=150):
     clean_lines = []
     for raw_line in clean_text.splitlines():
         line = raw_line.strip()
-        if not line or line.lower() in ignored_exact_lines:
+        if not line:
+            if clean_lines and clean_lines[-1] != "":
+                clean_lines.append("")
+            continue
+        if line.lower() in ignored_exact_lines:
             continue
         is_structural = line.startswith(("#", "**", "•", "|", ">"))
         if not is_structural and len(line) < 10:
             continue
         clean_lines.append(line)
+
+    while clean_lines and clean_lines[-1] == "":
+        clean_lines.pop()
 
     formatted_content = "\n".join(clean_lines)
     formatted_content = re.sub(r'\s+([,\.\?!])', r'\1', formatted_content)
@@ -773,8 +782,34 @@ def run_smoke_tests(page_data, logger, max_line_chars=1200, max_table_row_chars=
 # === API LEVEL ===
 IGNORED_TITLE_SUFFIXES = ("/collection_ui", "_collection_ui", "/collection ui", "/ui", "/alpha")
 
+# Helper function to avoid bad requests
+def _api_get_with_backoff(session, params, max_retries=4, base_backoff=2.0):
+    response = None
+    for attempt in range(max_retries + 1):
+        response = session.get(API_URL, params=params)
+        if response.status_code == 200:
+            return response
+
+        if response.status_code in (429, 503) and attempt < max_retries:
+            retry_after = response.headers.get("Retry-After")
+            wait_time = (
+                float(retry_after)
+                if retry_after and retry_after.isdigit()
+                else base_backoff * (2 ** attempt)
+            )
+            print(f"[!] HTTP {response.status_code} rate-limited. Backing off for {wait_time:.1f}s...")
+            time.sleep(wait_time)
+            continue
+
+        return response
+    return response
+
+
+# Ignore ADMIN, UI, Alpha, and Changelog pages
 def should_ignore_title(title):
     lower_title = title.strip().lower()
+    if lower_title == "changelog" or lower_title.startswith("changelog/"):
+        return True
     if lower_title.endswith(IGNORED_TITLE_SUFFIXES):
         return True
     if re.search(r"\badmin\b", lower_title):
@@ -792,16 +827,17 @@ def get_single_page(title, db_path=DB_PATH, force_refresh=False):
     return parse_raw_html(raw_page)
 
 
-def fetch_allpages_titles(limit=100, session=None):
+def fetch_allpages_titles(limit=100, session=None, seed=None, delay=0.5):
     if session is None:
         session = requests.Session(impersonate="chrome120")
         session.headers.update(HEADERS)
 
     titles = []
     apcontinue = None
+    fetch_all = seed is not None or limit is None
 
-    while limit is None or len(titles) < limit:
-        batch_size = 500 if limit is None else min(500, limit - len(titles))
+    while fetch_all or len(titles) < limit:
+        batch_size = 500 if fetch_all else min(500, limit - len(titles))
         params = {
             "action": "query",
             "list": "allpages",
@@ -813,7 +849,7 @@ def fetch_allpages_titles(limit=100, session=None):
         if apcontinue:
             params["apcontinue"] = apcontinue
 
-        response = session.get(API_URL, params=params)
+        response = _api_get_with_backoff(session, params)
         if response.status_code != 200:
             print(f"[!] allpages HTTP Error {response.status_code}")
             break
@@ -830,15 +866,24 @@ def fetch_allpages_titles(limit=100, session=None):
         if not apcontinue:
             break
 
+        if delay > 0:
+            time.sleep(delay)
+
+    if seed is not None:
+        rng = random.Random(seed)
+        if limit is not None and limit < len(titles):
+            return rng.sample(titles, limit)
+        rng.shuffle(titles)
+
     return titles
 
 
-def get_batch_pages(limit=100, db_path=DB_PATH, force_refresh=False, delay=0.5):
+def get_batch_pages(limit=100, db_path=DB_PATH, force_refresh=False, delay=0.75, seed=None):
     logger = setup_error_logger()
     session = requests.Session(impersonate="chrome120")
     session.headers.update(HEADERS)
 
-    titles = fetch_allpages_titles(limit=limit, session=session)
+    titles = fetch_allpages_titles(limit=limit, session=session, seed=seed, delay=delay)
     print(f"[*] Retrieved {len(titles)} titles via allpages.\n")
 
     results = []
@@ -847,34 +892,39 @@ def get_batch_pages(limit=100, db_path=DB_PATH, force_refresh=False, delay=0.5):
             print(f"[~] ({idx}/{len(titles)}) Skipped '{title}' (ignored UI/Alpha page)")
             continue
 
-        was_cached = not force_refresh and get_cached_page(title, db_path=db_path) is not None
-        raw_page = fetch_raw_page(title, db_path=db_path, force_refresh=force_refresh, session=session)
+        raw_page, from_cache = fetch_raw_page(
+            title,
+            db_path=db_path,
+            force_refresh=force_refresh,
+            session=session,
+            return_cache_flag=True,
+        )
         if not raw_page:
             logger.warning(f"[{title}] FETCH_FAILED")
+            if not from_cache and delay > 0:
+                time.sleep(delay)
             continue
 
         page_data = parse_raw_html(raw_page)
         if not page_data:
             print(f"[~] ({idx}/{len(titles)}) Skipped '{title}' (tiny / empty / template page)")
-            if not was_cached and delay > 0:
-                time.sleep(delay)
-            continue
+        else:
+            warnings = run_smoke_tests(page_data, logger)
+            status = f"WARN ({len(warnings)} issues logged)" if warnings else "PASS"
+            print(
+                f"[+] ({idx}/{len(titles)}) {page_data['title']} "
+                f"| Chars: {len(page_data['content'])} | Smoke Test: {status}"
+            )
+            results.append(page_data)
 
-        warnings = run_smoke_tests(page_data, logger)
-        status = f"WARN ({len(warnings)} issues logged)" if warnings else "PASS"
-        print(
-            f"[+] ({idx}/{len(titles)}) {page_data['title']} "
-            f"| Chars: {len(page_data['content'])} | Smoke Test: {status}"
-        )
-        results.append(page_data)
-
-        if not was_cached and delay > 0:
+        # Sleep ONLY after an actual HTTP API call (never for SQLite cache hits)
+        if not from_cache and delay > 0:
             time.sleep(delay)
 
     return results
 
 if __name__ == "__main__":
-    batch_results = get_batch_pages(limit=150, delay=0.5)
+    batch_results = get_batch_pages(limit=150, delay=0.5, seed=42)
     print("\n" + "=" * 80)
     print(f"BATCH COMPLETE: {len(batch_results)} valid pages parsed. Check '{LOG_PATH}' for any warnings.")
     print("=" * 80)
