@@ -1,3 +1,13 @@
+"""
+Author: RR
+Python Version: 3.10.12
+Purpose:
+- TEST for the following characteristics
+    - Ingest SkyBlock data through the MediaWiki API
+    - Cache raw HTML in SQLite before parsing
+    - Format and clean data so that it is ready to be chunked
+- Testing is performed through checking individual functionality and ensuring functionality is preserved across all parsing
+"""
 import logging
 import sqlite3
 import sys
