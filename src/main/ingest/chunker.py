@@ -139,7 +139,7 @@ def _split_blocks(section_text: str) -> list[tuple[str, str]]:
 def _split_markdown_table(
     table_text: str,
     header_prefix: str,
-    max_table_size: int,
+    max_table_size: int | None,
     fallback_splitter: RecursiveCharacterTextSplitter,
 ) -> list[str]:
     """
@@ -150,7 +150,7 @@ def _split_markdown_table(
     rows = [r.strip() for r in table_text.splitlines() if r.strip()]
     full_table = f"{header_prefix}\n\n{table_text}".strip() if header_prefix else table_text
 
-    if len(full_table) <= max_table_size:
+    if max_table_size is None or len(full_table) <= max_table_size:
         return [full_table]
 
     if len(rows) <= 2:
@@ -215,7 +215,7 @@ def chunk_page(
     page_data: dict,
     chunk_size: int = 1000,
     chunk_overlap: int = 150,
-    max_table_size: int = 1800,
+    max_table_size: int | None = None,
 ) -> list[Document]:
     """
     Chunk a single parsed wiki page dictionary into LangChain Documents.
@@ -278,19 +278,41 @@ def chunk_page(
 
         blocks = _split_blocks(body_without_header)
 
+        # Merge short pre-table captions (e.g. "Golden Dragon Pet") into the table header prefix
+        merged_blocks: list[tuple[str, str, str]] = []
+        pending_caption = ""
+        for block_type, block_text in blocks:
+            if block_type == "prose" and len(block_text) <= 120 and "\n" not in block_text:
+                pending_caption = f"{pending_caption}\n{block_text}".strip() if pending_caption else block_text
+            else:
+                effective_header = (
+                    f"{section_header}\n{pending_caption}".strip()
+                    if pending_caption
+                    else section_header
+                )
+                merged_blocks.append((block_type, block_text, effective_header))
+                pending_caption = ""
+
+        if pending_caption:
+            merged_blocks.append(("prose", pending_caption, section_header))
+
         # Keep single-block sections intact up to max_table_size (for tables) or chunk_size (for prose)
-        if len(blocks) == 1:
-            single_type, _ = blocks[0]
-            limit = max_table_size if single_type == "table" else chunk_size
-            if len(section_text) <= limit:
-                raw_chunks.append((section_text, h_meta))
+        if len(merged_blocks) == 1:
+            single_type, single_body, single_header = merged_blocks[0]
+            full_single = f"{single_header}\n\n{single_body}".strip() if single_header else single_body
+            if single_type == "table":
+                if max_table_size is None or len(full_single) <= max_table_size:
+                    raw_chunks.append((full_single, h_meta))
+                    continue
+            elif len(full_single) <= chunk_size:
+                raw_chunks.append((full_single, h_meta))
                 continue
 
-        for block_type, block_text in blocks:
+        for block_type, block_text, effective_header in merged_blocks:
             if block_type == "table":
                 table_slices = _split_markdown_table(
                     table_text=block_text,
-                    header_prefix=section_header,
+                    header_prefix=effective_header,
                     max_table_size=max_table_size,
                     fallback_splitter=recursive_splitter,
                 )
@@ -302,8 +324,8 @@ def chunk_page(
                     cleaned_slice = p_slice.strip()
                     if not cleaned_slice:
                         continue
-                    if section_header and not cleaned_slice.startswith("#"):
-                        cleaned_slice = f"{section_header}\n{cleaned_slice}"
+                    if effective_header and not cleaned_slice.startswith("#"):
+                        cleaned_slice = f"{effective_header}\n{cleaned_slice}"
                     raw_chunks.append((cleaned_slice, h_meta))
 
     total_chunks = len(raw_chunks)
@@ -409,6 +431,6 @@ if __name__ == "__main__":
         db_path=DB_PATH,
         chunk_size=1000,
         chunk_overlap=150,
-        max_table_size=1800,
+        max_table_size=None,
         force_refresh=False,
     )
