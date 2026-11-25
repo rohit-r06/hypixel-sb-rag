@@ -7,14 +7,26 @@ Purpose:
 - Keep infoboxes and Markdown tables intact where possible, and repeat headers when splitting oversized tables
 - Return LangChain Document chunks with ChromaDB-ready metadata
 """
+import argparse
+import logging
 import re
-import sys
+import sqlite3
+from pathlib import Path
 from langchain_core.documents import Document
 from langchain_text_splitters import (
     MarkdownHeaderTextSplitter,
     RecursiveCharacterTextSplitter,
 )
-from scraper import DB_PATH, get_single_page
+from scraper import (
+    DB_PATH,
+    get_all_db_titles,
+    get_cached_page,
+    get_single_page,
+    parse_raw_html,
+    should_ignore_title,
+)
+
+CHUNK_LOG_PATH = "potential_chunk_errors.log"
 
 
 HEADERS_TO_SPLIT_ON = [
@@ -362,7 +374,7 @@ def chunk_pages(
     pages: list[dict],
     chunk_size: int = 1000,
     chunk_overlap: int = 150,
-    max_table_size: int = 1800,
+    max_table_size: int | None = None,
 ) -> list[Document]:
     """Batch-chunk a list of parsed page dictionaries into LangChain Documents."""
     all_documents: list[Document] = []
@@ -378,13 +390,238 @@ def chunk_pages(
     return all_documents
 
 
+# === SMOKE TESTS & LOGGING ===
+def setup_chunk_error_logger(log_path: str = CHUNK_LOG_PATH) -> logging.Logger:
+    logger = logging.getLogger("chunk_smoke_tests")
+    logger.setLevel(logging.WARNING)
+    if not logger.handlers:
+        handler = logging.FileHandler(log_path, mode="w", encoding="utf-8")
+        formatter = logging.Formatter(
+            "%(asctime)s | %(levelname)s | %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+        handler.setFormatter(formatter)
+        logger.addHandler(handler)
+    return logger
+
+
+def run_chunk_smoke_tests(
+    page_data: dict,
+    docs: list[Document],
+    logger: logging.Logger,
+    chunk_size: int = 1000,
+    max_table_size: int | None = None,
+    seen_chunk_ids: set[str] | None = None,
+) -> list[str]:
+    title = str(page_data.get("title", "UNKNOWN"))
+    page_id = page_data.get("page_id", "UNKNOWN")
+    source_content = str(page_data.get("content", ""))
+    warnings: list[str] = []
+
+    if not docs:
+        if source_content.strip():
+            warnings.append("EMPTY_CHUNK_LIST: parsed page produced 0 chunks")
+        for w in warnings:
+            logger.warning(f"[{title} | ID:{page_id}] {w}")
+        return warnings
+
+    total_docs = len(docs)
+    total_chunk_non_ws = 0
+
+    for idx, doc in enumerate(docs):
+        text = doc.page_content
+        meta = doc.metadata
+        chunk_id = meta.get("chunk_id")
+
+        # 1. Index & global ID checks
+        if meta.get("chunk_index") != idx or meta.get("total_chunks") != total_docs:
+            warnings.append(
+                f"INVALID_CHUNK_INDEX (chunk {idx + 1}): "
+                f"got index={meta.get('chunk_index')}, total={meta.get('total_chunks')}"
+            )
+
+        if seen_chunk_ids is not None and isinstance(chunk_id, str):
+            if chunk_id in seen_chunk_ids:
+                warnings.append(f"DUPLICATE_CHUNK_ID: '{chunk_id}'")
+            else:
+                seen_chunk_ids.add(chunk_id)
+
+        # 2. ChromaDB primitive metadata validation
+        for k, v in meta.items():
+            if not isinstance(v, (str, int, float, bool)):
+                warnings.append(
+                    f"INVALID_METADATA_TYPE (chunk {idx + 1}, key='{k}'): {type(v).__name__}"
+                )
+
+        # 3. Empty or heading-only chunk detection
+        non_header_lines = [
+            ln.strip()
+            for ln in text.splitlines()
+            if ln.strip() and not re.match(r"^#{1,6}\s+", ln.strip())
+        ]
+        if not non_header_lines:
+            warnings.append(f"HEADER_ONLY_CHUNK (chunk {idx + 1}/{total_docs}): no body text")
+
+        # 4. Markdown table column consistency & separator presence (evaluated per contiguous table)
+        tables: list[list[str]] = []
+        current_table: list[str] = []
+        for ln in text.splitlines():
+            stripped = ln.strip()
+            if stripped.startswith("|") and stripped.endswith("|"):
+                current_table.append(stripped)
+            elif current_table:
+                tables.append(current_table)
+                current_table = []
+        if current_table:
+            tables.append(current_table)
+
+        has_table = bool(tables)
+        for t_idx, table_lines in enumerate(tables, start=1):
+            if len(table_lines) > 1 and not any(
+                re.match(r"^\|[\s:\-\|]+\|$", ln) for ln in table_lines
+            ):
+                warnings.append(
+                    f"TABLE_MISSING_SEPARATOR (chunk {idx + 1}/{total_docs}, table {t_idx}): table lacks header separator"
+                )
+
+            expected_cols = None
+            for t_row in table_lines:
+                unescaped = re.sub(r"\\\|", "", t_row)
+                cols = unescaped.count("|") - 1
+                if expected_cols is None:
+                    expected_cols = cols
+                elif cols != expected_cols:
+                    warnings.append(
+                        f"BROKEN_MD_TABLE (chunk {idx + 1}/{total_docs}, table {t_idx}): expected {expected_cols} cols, got {cols}"
+                    )
+                    break
+
+        # 5. Size bounds check
+        if has_table:
+            if max_table_size is not None and len(text) > max_table_size + 250:
+                warnings.append(
+                    f"OVERSIZED_TABLE_CHUNK (chunk {idx + 1}/{total_docs}, len={len(text)} > {max_table_size + 250})"
+                )
+        elif len(text) > chunk_size + 250:
+            warnings.append(
+                f"OVERSIZED_PROSE_CHUNK (chunk {idx + 1}/{total_docs}, len={len(text)} > {chunk_size + 250})"
+            )
+
+        total_chunk_non_ws += len(re.sub(r"\s+", "", text))
+
+    # 6. Content retention check (ensures splitting did not drop text)
+    source_non_ws = len(re.sub(r"\s+", "", source_content))
+    if source_non_ws > 0 and total_chunk_non_ws < int(source_non_ws * 0.85):
+        warnings.append(
+            f"CONTENT_LOSS: chunked non-ws chars ({total_chunk_non_ws}) < 85% of source ({source_non_ws})"
+        )
+
+    for warning in warnings:
+        logger.warning(f"[{title} | ID:{page_id}] {warning}")
+
+    return warnings
+
+
+# === BATCH & INSPECTION ENTRYPOINTS ===
+def get_batch_chunks(
+    limit: int | None = None,
+    db_path: str = DB_PATH,
+    chunk_size: int = 1000,
+    chunk_overlap: int = 150,
+    max_table_size: int | None = None,
+    seed: int | None = None,
+) -> list[Document]:
+    """
+    Load all cached wiki pages from SQLite, parse, chunk, and run smoke tests
+    across the corpus, logging any anomalies to `CHUNK_LOG_PATH`.
+    """
+    logger = setup_chunk_error_logger()
+    titles = get_all_db_titles(db_path=db_path, limit=limit, seed=seed)
+    print(f"[*] Loaded {len(titles)} titles directly from {db_path} for batch chunking.\n")
+
+    all_documents: list[Document] = []
+    seen_chunk_ids: set[str] = set()
+    pages_chunked = 0
+    pages_skipped = 0
+    pages_with_warnings = 0
+    total_warnings = 0
+
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        for idx, title in enumerate(titles, start=1):
+            if should_ignore_title(title):
+                pages_skipped += 1
+                continue
+
+            raw_page = get_cached_page(title, db_path=db_path, conn=conn)
+            if not raw_page:
+                logger.warning(f"[{title}] CACHE_MISS")
+                pages_skipped += 1
+                continue
+
+            page_data = parse_raw_html(raw_page)
+            if not page_data:
+                pages_skipped += 1
+                continue
+
+            docs = chunk_page(
+                page_data,
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+                max_table_size=max_table_size,
+            )
+            warnings = run_chunk_smoke_tests(
+                page_data=page_data,
+                docs=docs,
+                logger=logger,
+                chunk_size=chunk_size,
+                max_table_size=max_table_size,
+                seen_chunk_ids=seen_chunk_ids,
+            )
+
+            pages_chunked += 1
+            all_documents.extend(docs)
+
+            if warnings:
+                pages_with_warnings += 1
+                total_warnings += len(warnings)
+
+            lengths = [len(d.page_content) for d in docs]
+            len_summary = f"{min(lengths)}..{max(lengths)}" if lengths else "0"
+            status = f"WARN ({len(warnings)} issues logged)" if warnings else "PASS"
+            print(
+                f"[+] ({idx}/{len(titles)}) {page_data['title']} "
+                f"| Chunks: {len(docs)} (chars: {len_summary}) | Smoke Test: {status}"
+            )
+
+    all_lengths = [len(d.page_content) for d in all_documents]
+    print("\n" + "=" * 80)
+    print(
+        f"CHUNK BATCH COMPLETE: {pages_chunked} pages chunked ({pages_skipped} skipped) "
+        f"-> {len(all_documents)} total chunks."
+    )
+    if all_lengths:
+        print(
+            f"CHUNK CHAR STATS: Min: {min(all_lengths)} | "
+            f"Avg: {sum(all_lengths) // len(all_lengths)} | Max: {max(all_lengths)}"
+        )
+    print(
+        f"SMOKE AUDIT: {pages_with_warnings} pages with warnings ({total_warnings} total warnings). "
+        f"Check '{CHUNK_LOG_PATH}' for details."
+    )
+    print("=" * 80)
+
+    return all_documents
+
+
 def inspect_page_chunks(
     title: str,
     db_path: str = DB_PATH,
     chunk_size: int = 1000,
     chunk_overlap: int = 150,
-    max_table_size: int = 1800,
+    max_table_size: int | None = None,
     force_refresh: bool = False,
+    show_parsed: bool = False,
 ) -> list[Document]:
     """Load, parse, chunk, and print all chunks for a single wiki page."""
     page_data = get_single_page(title, db_path=db_path, force_refresh=force_refresh)
@@ -410,6 +647,12 @@ def inspect_page_chunks(
         )
     print("=" * 80)
 
+    if show_parsed:
+        print("\n>>> PARSED MARKDOWN SOURCE <<<")
+        print("-" * 40)
+        print(page_data["content"])
+        print("-" * 40)
+
     for doc in docs:
         idx = doc.metadata["chunk_index"]
         total = doc.metadata["total_chunks"]
@@ -422,15 +665,135 @@ def inspect_page_chunks(
     return docs
 
 
-if __name__ == "__main__":
-    TARGET_PAGE = "Gyrokinetic Wand"
-    page_to_inspect = " ".join(sys.argv[1:]).strip() if len(sys.argv) > 1 else TARGET_PAGE
+def extract_logged_error_pages(log_path: str = CHUNK_LOG_PATH) -> dict[str, list[str]]:
+    """
+    Parse `potential_chunk_errors.log` and return an ordered mapping of
+    `{page_title: [logged_warning_messages...]}`.
+    """
+    log_file = Path(log_path)
+    if not log_file.exists():
+        print(f"[!] Log file not found: {log_file.resolve()}")
+        return {}
 
-    inspect_page_chunks(
-        title=page_to_inspect,
-        db_path=DB_PATH,
-        chunk_size=1000,
-        chunk_overlap=150,
-        max_table_size=None,
-        force_refresh=False,
+    line_pattern = re.compile(r"\|\s*WARNING\s*\|\s*\[(.+?)(?:\s*\|\s*ID:\d+)?\]\s*(.+)$")
+    pages_with_errors: dict[str, list[str]] = {}
+
+    for raw_line in log_file.read_text(encoding="utf-8").splitlines():
+        match = line_pattern.search(raw_line)
+        if not match:
+            continue
+        title = match.group(1).strip()
+        detail = match.group(2).strip()
+        pages_with_errors.setdefault(title, []).append(detail)
+
+    return pages_with_errors
+
+
+def inspect_logged_errors(
+    log_path: str = CHUNK_LOG_PATH,
+    db_path: str = DB_PATH,
+    chunk_size: int = 1000,
+    chunk_overlap: int = 150,
+    max_table_size: int | None = None,
+    show_parsed: bool = True,
+) -> None:
+    """
+    Iterate through every unique page recorded in `potential_chunk_errors.log`,
+    displaying the logged warnings alongside the parsed Markdown and chunks.
+    """
+    error_map = extract_logged_error_pages(log_path=log_path)
+    if not error_map:
+        print(f"[*] No logged page errors found in '{log_path}'.")
+        return
+
+    print(f"[*] Found {len(error_map)} unique page(s) with logged warnings in '{log_path}'.\n")
+
+    for idx, (title, logged_warnings) in enumerate(error_map.items(), start=1):
+        print("#" * 80)
+        print(f"ERROR PAGE {idx}/{len(error_map)}: {title}")
+        for w in logged_warnings:
+            print(f"  -> LOGGED WARNING: {w}")
+        print("#" * 80)
+
+        inspect_page_chunks(
+            title=title,
+            db_path=db_path,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+            max_table_size=max_table_size,
+            force_refresh=False,
+            show_parsed=show_parsed,
+        )
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Chunk parsed Hypixel SkyBlock Wiki pages and audit chunk quality."
     )
+    parser.add_argument(
+        "title",
+        nargs="*",
+        help="Optional wiki page title to inspect individually (e.g. 'Golden Dragon Pet').",
+    )
+    parser.add_argument(
+        "--errors",
+        "--errors-only",
+        action="store_true",
+        dest="errors_only",
+        help="Inspect only the pages recorded in potential_chunk_errors.log.",
+    )
+    parser.add_argument(
+        "--log-path",
+        default=CHUNK_LOG_PATH,
+        help=f"Path to the chunk error log file (default: {CHUNK_LOG_PATH}).",
+    )
+    parser.add_argument(
+        "--db-path",
+        default=DB_PATH,
+        help=f"Path to the SQLite cache database (default: {DB_PATH}).",
+    )
+    parser.add_argument(
+        "--no-parsed",
+        action="store_true",
+        help="Omit the raw parsed Markdown output when inspecting logged error pages.",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Optional page limit when running full corpus batch mode.",
+    )
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+
+    if args.errors_only:
+        inspect_logged_errors(
+            log_path=args.log_path,
+            db_path=args.db_path,
+            chunk_size=1000,
+            chunk_overlap=150,
+            max_table_size=None,
+            show_parsed=not args.no_parsed,
+        )
+    elif args.title:
+        page_to_inspect = " ".join(args.title).strip()
+        inspect_page_chunks(
+            title=page_to_inspect,
+            db_path=args.db_path,
+            chunk_size=1000,
+            chunk_overlap=150,
+            max_table_size=None,
+            force_refresh=False,
+            show_parsed=False,
+        )
+    else:
+        get_batch_chunks(
+            limit=args.limit,
+            db_path=args.db_path,
+            chunk_size=1000,
+            chunk_overlap=150,
+            max_table_size=None,
+        )
