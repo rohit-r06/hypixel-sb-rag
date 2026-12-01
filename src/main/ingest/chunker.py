@@ -4,7 +4,7 @@ Python Version: 3.10.12
 Purpose:
 - Take parsed wiki page and chunk it
 - Chunk by markdown headers to preserve section hierarchy
-- Keep infoboxes and Markdown tables intact where possible, and repeat headers when splitting oversized tables
+- Keep small tables inline; store oversized tables in SQLite KV store and embed compact semantic keys
 - Return LangChain Document chunks with ChromaDB-ready metadata
 """
 import argparse
@@ -37,6 +37,94 @@ HEADERS_TO_SPLIT_ON = [
 ]
 
 
+# === SQLITE KV TABLE STORE ===
+def init_table_store(db_path: str = DB_PATH) -> None:
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS table_store (
+                table_id TEXT PRIMARY KEY,
+                page_id INTEGER NOT NULL,
+                revid INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                section TEXT NOT NULL,
+                table_markdown TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_table_store_page_id ON table_store (page_id)
+        """)
+
+
+def save_table_kv_store(table_records: list[dict], db_path: str = DB_PATH) -> None:
+    if not table_records:
+        return
+    init_table_store(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.executemany(
+            """
+            INSERT INTO table_store (table_id, page_id, revid, title, section, table_markdown, created_at)
+            VALUES (:table_id, :page_id, :revid, :title, :section, :table_markdown, CURRENT_TIMESTAMP)
+            ON CONFLICT(table_id) DO UPDATE SET
+                page_id = excluded.page_id,
+                revid = excluded.revid,
+                title = excluded.title,
+                section = excluded.section,
+                table_markdown = excluded.table_markdown,
+                created_at = CURRENT_TIMESTAMP
+            """,
+            table_records,
+        )
+
+
+def resolve_table_chunks(
+    docs: list[Document],
+    db_path: str = DB_PATH,
+    table_lookup: dict[str, str] | None = None,
+) -> list[Document]:
+    """
+    Hydrate retrieved LangChain Documents: for any chunk with `is_table=True`,
+    swap `page_content` from the compact semantic key back to the full Markdown table.
+    """
+    needed_ids = [
+        str(d.metadata["table_id"])
+        for d in docs
+        if d.metadata.get("is_table") and d.metadata.get("table_id")
+    ]
+    if not needed_ids:
+        return docs
+
+    resolved_map: dict[str, str] = dict(table_lookup) if table_lookup else {}
+    missing_ids = [tid for tid in needed_ids if tid not in resolved_map]
+
+    if missing_ids:
+        init_table_store(db_path)
+        placeholders = ", ".join("?" for _ in missing_ids)
+        with sqlite3.connect(db_path) as conn:
+            rows = conn.execute(
+                f"SELECT table_id, table_markdown FROM table_store WHERE table_id IN ({placeholders})",
+                missing_ids,
+            ).fetchall()
+            for tid, md in rows:
+                resolved_map[tid] = md
+
+    hydrated: list[Document] = []
+    for doc in docs:
+        tid = str(doc.metadata.get("table_id", ""))
+        if doc.metadata.get("is_table") and tid in resolved_map:
+            hydrated.append(
+                Document(
+                    page_content=resolved_map[tid],
+                    metadata=dict(doc.metadata),
+                )
+            )
+        else:
+            hydrated.append(doc)
+
+    return hydrated
+
+
+# === CHUNKING HELPERS ===
 def _split_leading_headers(text: str) -> tuple[str, str]:
     """
     Separate consecutive Markdown heading lines at the top of a section from
@@ -114,10 +202,12 @@ def _merge_infobox_sections(header_docs: list[Document], max_chars: int) -> list
     return merged
 
 
+_LIST_ITEM_RE = re.compile(r"^(?:[-*•]|\d+[.)])\s+(.+)$")
+
+
 def _split_blocks(section_text: str) -> list[tuple[str, str]]:
     """
-    Separate a section into ordered ('prose', text) and ('table', text) blocks
-    so Markdown tables can be split row-by-row with repeated column headers.
+    Separate a section into ordered ('prose', text), ('list', text), and ('table', text) blocks.
     """
     blocks: list[tuple[str, str]] = []
     current_lines: list[str] = []
@@ -125,8 +215,29 @@ def _split_blocks(section_text: str) -> list[tuple[str, str]]:
 
     for line in section_text.splitlines():
         stripped = line.strip()
+        if not stripped:
+            if current_lines:
+                if current_type == "table":
+                    block_text = "\n".join(current_lines).strip()
+                    if block_text:
+                        blocks.append(("table", block_text))
+                    current_lines = []
+                    current_type = None
+                else:
+                    current_lines.append(line)
+            continue
+
         is_table_line = stripped.startswith("|") and stripped.endswith("|")
-        line_type = "table" if is_table_line else "prose"
+        is_list_line = bool(_LIST_ITEM_RE.match(stripped)) or (
+            current_type == "list" and line.startswith((" ", "\t"))
+        )
+
+        if is_table_line:
+            line_type = "table"
+        elif is_list_line:
+            line_type = "list"
+        else:
+            line_type = "prose"
 
         if current_type is None:
             current_type = line_type
@@ -148,28 +259,68 @@ def _split_blocks(section_text: str) -> list[tuple[str, str]]:
     return blocks
 
 
-def _split_markdown_table(
+def _extract_trailing_list_caption(prose_text: str) -> tuple[str, str]:
+    """
+    If a prose block ends with a short standalone label line (such as
+    'List of Enchantments') immediately before a list block, detach it so it
+    can serve as the list's caption/table column header.
+    """
+    paragraphs = [p.strip() for p in prose_text.split("\n\n") if p.strip()]
+    if len(paragraphs) < 2:
+        return prose_text, ""
+
+    candidate = paragraphs[-1]
+    if (
+        len(candidate) <= 100
+        and "\n" not in candidate
+        and not candidate.endswith((".", "!", "?"))
+        and not candidate.startswith(("#", "|", ">", "•", "-", "*"))
+    ):
+        return "\n\n".join(paragraphs[:-1]).strip(), candidate
+
+    return prose_text, ""
+
+
+def _list_to_markdown_table(list_text: str, column_title: str = "Items") -> str:
+    """
+    Convert a bulleted or numbered list block into a single-column Markdown table
+    so oversized lists can be stored in the SQLite KV store and indexed via semantic keys.
+    """
+    items: list[str] = []
+    for raw_line in list_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        match = _LIST_ITEM_RE.match(stripped)
+        if match:
+            items.append(match.group(1).strip().replace("|", "\\|"))
+        elif items:
+            continuation = stripped.replace("|", "\\|")
+            items[-1] = f"{items[-1]} <br> {continuation}"
+        else:
+            items.append(stripped.replace("|", "\\|"))
+
+    header_label = (column_title or "Items").replace("|", "\\|").strip()
+    md_lines = [f"| {header_label} |", "| --- |"]
+    for item in items:
+        md_lines.append(f"| {item} |")
+    return "\n".join(md_lines)
+
+
+def _build_table_semantic_key(
     table_text: str,
     header_prefix: str,
-    max_table_size: int | None,
-    fallback_splitter: RecursiveCharacterTextSplitter,
-) -> list[str]:
+    max_chars: int = 950,
+) -> str:
     """
-    Keep tables intact up to `max_table_size`. When a table exceeds `max_table_size`,
-    split along row boundaries while repeating multi-row table headers and keeping
-    sub-banner rows attached to the data row beneath them.
+    Build a dense, MiniLM-sized semantic summary of an oversized Markdown table
+    (headings, caption, column names, row count, and boundary rows) for vector indexing.
     """
     rows = [r.strip() for r in table_text.splitlines() if r.strip()]
-    full_table = f"{header_prefix}\n\n{table_text}".strip() if header_prefix else table_text
+    if not rows:
+        return header_prefix[:max_chars]
 
-    if max_table_size is None or len(full_table) <= max_table_size:
-        return [full_table]
-
-    if len(rows) <= 2:
-        return fallback_splitter.split_text(full_table)
-
-    # Capture table header (including a secondary column-header row beneath a banner row)
-    has_separator = bool(re.match(r"^\|[\s:\-\|]+\|$", rows[1]))
+    has_separator = len(rows) > 1 and bool(re.match(r"^\|[\s:\-\|]+\|$", rows[1]))
     header_end = 2 if has_separator else 1
     if (
         has_separator
@@ -179,55 +330,69 @@ def _split_markdown_table(
     ):
         header_end = 3
 
-    table_header = "\n".join(rows[:header_end])
-    data_rows = rows[header_end:]
+    header_rows = rows[:header_end]
+    data_rows = [
+        r for r in rows[header_end:]
+        if not re.match(r"^\|[\s:\-\|]+\|$", r)
+    ]
 
-    # Group sub-banner rows (e.g. `| Leveling Bonuses | |`) with the row immediately below them
-    row_units: list[str] = []
-    idx = 0
-    while idx < len(data_rows):
-        if _is_table_banner_row(data_rows[idx]) and idx + 1 < len(data_rows):
-            row_units.append(f"{data_rows[idx]}\n{data_rows[idx + 1]}")
-            idx += 2
+    banner_title = ""
+    col_header_row = header_rows[0]
+    if len(header_rows) >= 3 and _is_table_banner_row(header_rows[0]):
+        banner_cells = [c.strip() for c in header_rows[0].strip().strip("|").split("|") if c.strip()]
+        banner_title = banner_cells[0] if banner_cells else ""
+        col_header_row = header_rows[2]
+
+    col_names = [
+        re.sub(r"\s*<br>\s*", " / ", c.strip())
+        for c in col_header_row.strip().strip("|").split("|")
+        if c.strip()
+    ]
+
+    parts: list[str] = []
+    if header_prefix:
+        parts.append(header_prefix.strip())
+
+    table_label = f"Table: {banner_title}" if banner_title else "Table"
+    parts.append(f"{table_label} ({len(data_rows)} rows)")
+
+    if col_names:
+        parts.append("Columns: " + " | ".join(col_names))
+
+    sample_indices: list[int] = []
+    if data_rows:
+        sample_indices.append(0)
+        if len(data_rows) > 2:
+            sample_indices.append(len(data_rows) // 2)
+        if len(data_rows) > 1:
+            sample_indices.append(len(data_rows) - 1)
+
+    sample_lines: list[str] = []
+    for s_idx in sample_indices:
+        clean_row = re.sub(r"\s*<br>\s*", "; ", data_rows[s_idx])
+        if len(clean_row) > 220:
+            clean_row = clean_row[:217].rstrip() + "..."
+        sample_lines.append(f"Row {s_idx + 1}: {clean_row}")
+
+    base_key = "\n".join(parts)
+    for s_line in sample_lines:
+        candidate = f"{base_key}\n{s_line}"
+        if len(candidate) <= max_chars:
+            base_key = candidate
         else:
-            row_units.append(data_rows[idx])
-            idx += 1
+            break
 
-    prefix_parts = [p for p in (header_prefix, table_header) if p]
-    base_prefix = "\n\n".join(prefix_parts) if len(prefix_parts) == 2 else prefix_parts[0]
+    if len(base_key) > max_chars:
+        base_key = base_key[: max_chars - 3].rstrip() + "..."
 
-    chunks: list[str] = []
-    current_units: list[str] = []
-    current_len = len(base_prefix)
-
-    for unit in row_units:
-        candidate_len = current_len + 1 + len(unit)
-        if current_units and candidate_len > max_table_size:
-            chunks.append(f"{base_prefix}\n" + "\n".join(current_units))
-            current_units = [unit]
-            current_len = len(base_prefix) + 1 + len(unit)
-        else:
-            current_units.append(unit)
-            current_len = candidate_len
-
-    if current_units:
-        chunks.append(f"{base_prefix}\n" + "\n".join(current_units))
-
-    final_chunks: list[str] = []
-    for chunk in chunks:
-        if len(chunk) > max_table_size:
-            final_chunks.extend(fallback_splitter.split_text(chunk))
-        else:
-            final_chunks.append(chunk)
-
-    return final_chunks
+    return base_key
 
 
 def chunk_page(
     page_data: dict,
     chunk_size: int = 1000,
     chunk_overlap: int = 150,
-    max_table_size: int | None = None,
+    table_records: list[dict] | None = None,
 ) -> list[Document]:
     """
     Chunk a single parsed wiki page dictionary into LangChain Documents.
@@ -266,7 +431,9 @@ def chunk_page(
     )
 
     header_docs = _merge_infobox_sections(md_splitter.split_text(content), max_chars=chunk_size)
-    raw_chunks: list[tuple[str, dict[str, str]]] = []
+    # Tuple: (chunk_text, h_meta, is_table, table_id)
+    raw_chunks: list[tuple[str, dict[str, str], bool, str]] = []
+    table_counter = 0
 
     for h_doc in header_docs:
         section_text = h_doc.page_content.strip()
@@ -285,52 +452,114 @@ def chunk_page(
 
         section_header, body_without_header = _split_leading_headers(section_text)
         if not body_without_header:
-            raw_chunks.append((section_text, h_meta))
+            raw_chunks.append((section_text, h_meta, False, ""))
             continue
 
         blocks = _split_blocks(body_without_header)
 
-        # Merge short pre-table captions (e.g. "Golden Dragon Pet") into the table header prefix
-        merged_blocks: list[tuple[str, str, str]] = []
+        # Merge short pre-table / pre-list captions into the block header prefix
+        merged_blocks: list[tuple[str, str, str, str]] = []
         pending_caption = ""
-        for block_type, block_text in blocks:
+        for idx_b, (block_type, block_text) in enumerate(blocks):
             if block_type == "prose" and len(block_text) <= 120 and "\n" not in block_text:
                 pending_caption = f"{pending_caption}\n{block_text}".strip() if pending_caption else block_text
-            else:
-                effective_header = (
-                    f"{section_header}\n{pending_caption}".strip()
-                    if pending_caption
-                    else section_header
-                )
-                merged_blocks.append((block_type, block_text, effective_header))
-                pending_caption = ""
-
-        if pending_caption:
-            merged_blocks.append(("prose", pending_caption, section_header))
-
-        # Keep single-block sections intact up to max_table_size (for tables) or chunk_size (for prose)
-        if len(merged_blocks) == 1:
-            single_type, single_body, single_header = merged_blocks[0]
-            full_single = f"{single_header}\n\n{single_body}".strip() if single_header else single_body
-            if single_type == "table":
-                if max_table_size is None or len(full_single) <= max_table_size:
-                    raw_chunks.append((full_single, h_meta))
-                    continue
-            elif len(full_single) <= chunk_size:
-                raw_chunks.append((full_single, h_meta))
                 continue
 
-        for block_type, block_text, effective_header in merged_blocks:
-            if block_type == "table":
-                table_slices = _split_markdown_table(
-                    table_text=block_text,
-                    header_prefix=effective_header,
-                    max_table_size=max_table_size,
-                    fallback_splitter=recursive_splitter,
+            if (
+                block_type == "prose"
+                and idx_b + 1 < len(blocks)
+                and blocks[idx_b + 1][0] == "list"
+            ):
+                trimmed_prose, trailing_caption = _extract_trailing_list_caption(block_text)
+                if trailing_caption:
+                    if trimmed_prose:
+                        prose_header = (
+                            f"{section_header}\n{pending_caption}".strip()
+                            if pending_caption
+                            else section_header
+                        )
+                        merged_blocks.append(("prose", trimmed_prose, prose_header, pending_caption))
+                        pending_caption = trailing_caption
+                    else:
+                        pending_caption = (
+                            f"{pending_caption}\n{trailing_caption}".strip()
+                            if pending_caption
+                            else trailing_caption
+                        )
+                    continue
+
+            effective_header = (
+                f"{section_header}\n{pending_caption}".strip()
+                if pending_caption
+                else section_header
+            )
+            merged_blocks.append((block_type, block_text, effective_header, pending_caption))
+            pending_caption = ""
+
+        if pending_caption:
+            merged_blocks.append(("prose", pending_caption, section_header, ""))
+
+        for block_type, block_text, effective_header, block_caption in merged_blocks:
+            deepest_sec = (
+                h_meta["h4"]
+                or h_meta["h3"]
+                or h_meta["h2"]
+                or h_meta["h1"]
+                or f"{title} - Overview"
+            )
+
+            if block_type == "list":
+                full_list = (
+                    f"{effective_header}\n\n{block_text}".strip()
+                    if effective_header
+                    else block_text
                 )
-                for t_slice in table_slices:
-                    raw_chunks.append((t_slice.strip(), h_meta))
+                if len(full_list) <= chunk_size:
+                    raw_chunks.append((full_list, h_meta, False, ""))
+                    continue
+
+                col_title = block_caption.splitlines()[-1].rstrip(":") if block_caption else deepest_sec
+                block_text = _list_to_markdown_table(block_text, column_title=col_title)
+                block_type = "table"
+
+            if block_type == "table":
+                full_table = (
+                    f"{effective_header}\n\n{block_text}".strip()
+                    if effective_header
+                    else block_text
+                )
+                if len(full_table) <= chunk_size:
+                    raw_chunks.append((full_table, h_meta, False, ""))
+                else:
+                    table_counter += 1
+                    table_id = f"{page_id}_{revid}_t{table_counter}"
+                    if table_records is not None:
+                        table_records.append(
+                            {
+                                "table_id": table_id,
+                                "page_id": page_id,
+                                "revid": revid,
+                                "title": title,
+                                "section": deepest_sec,
+                                "table_markdown": full_table,
+                            }
+                        )
+                    semantic_key = _build_table_semantic_key(
+                        table_text=block_text,
+                        header_prefix=effective_header,
+                        max_chars=chunk_size,
+                    )
+                    raw_chunks.append((semantic_key, h_meta, True, table_id))
             else:
+                full_prose = (
+                    f"{effective_header}\n\n{block_text}".strip()
+                    if effective_header
+                    else block_text
+                )
+                if len(full_prose) <= chunk_size:
+                    raw_chunks.append((full_prose, h_meta, False, ""))
+                    continue
+
                 prose_slices = recursive_splitter.split_text(block_text)
                 for p_slice in prose_slices:
                     cleaned_slice = p_slice.strip()
@@ -338,12 +567,12 @@ def chunk_page(
                         continue
                     if effective_header and not cleaned_slice.startswith("#"):
                         cleaned_slice = f"{effective_header}\n{cleaned_slice}"
-                    raw_chunks.append((cleaned_slice, h_meta))
+                    raw_chunks.append((cleaned_slice, h_meta, False, ""))
 
     total_chunks = len(raw_chunks)
     documents: list[Document] = []
 
-    for idx, (chunk_text, h_meta) in enumerate(raw_chunks):
+    for idx, (chunk_text, h_meta, is_table, table_id) in enumerate(raw_chunks):
         deepest_section = (
             h_meta["h4"]
             or h_meta["h3"]
@@ -362,6 +591,8 @@ def chunk_page(
             "h2": h_meta["h2"],
             "h3": h_meta["h3"],
             "h4": h_meta["h4"],
+            "is_table": is_table,
+            "table_id": table_id,
             "chunk_index": idx,
             "total_chunks": total_chunks,
         }
@@ -374,7 +605,7 @@ def chunk_pages(
     pages: list[dict],
     chunk_size: int = 1000,
     chunk_overlap: int = 150,
-    max_table_size: int | None = None,
+    table_records: list[dict] | None = None,
 ) -> list[Document]:
     """Batch-chunk a list of parsed page dictionaries into LangChain Documents."""
     all_documents: list[Document] = []
@@ -384,7 +615,7 @@ def chunk_pages(
                 page_data,
                 chunk_size=chunk_size,
                 chunk_overlap=chunk_overlap,
-                max_table_size=max_table_size,
+                table_records=table_records,
             )
         )
     return all_documents
@@ -410,8 +641,8 @@ def run_chunk_smoke_tests(
     docs: list[Document],
     logger: logging.Logger,
     chunk_size: int = 1000,
-    max_table_size: int | None = None,
     seen_chunk_ids: set[str] | None = None,
+    table_lookup: dict[str, str] | None = None,
 ) -> list[str]:
     title = str(page_data.get("title", "UNKNOWN"))
     page_id = page_data.get("page_id", "UNKNOWN")
@@ -462,10 +693,24 @@ def run_chunk_smoke_tests(
         if not non_header_lines:
             warnings.append(f"HEADER_ONLY_CHUNK (chunk {idx + 1}/{total_docs}): no body text")
 
+        # Resolve full Markdown table if this chunk is an offloaded table key
+        is_offloaded_table = bool(meta.get("is_table")) and bool(meta.get("table_id"))
+        full_table_md = (
+            table_lookup.get(str(meta["table_id"]), "")
+            if (is_offloaded_table and table_lookup)
+            else ""
+        )
+        if is_offloaded_table and table_lookup is not None and not full_table_md:
+            warnings.append(
+                f"MISSING_KV_TABLE (chunk {idx + 1}/{total_docs}): table_id='{meta.get('table_id')}'"
+            )
+
+        validation_text = full_table_md if full_table_md else text
+
         # 4. Markdown table column consistency & separator presence (evaluated per contiguous table)
         tables: list[list[str]] = []
         current_table: list[str] = []
-        for ln in text.splitlines():
+        for ln in validation_text.splitlines():
             stripped = ln.strip()
             if stripped.startswith("|") and stripped.endswith("|"):
                 current_table.append(stripped)
@@ -475,7 +720,6 @@ def run_chunk_smoke_tests(
         if current_table:
             tables.append(current_table)
 
-        has_table = bool(tables)
         for t_idx, table_lines in enumerate(tables, start=1):
             if len(table_lines) > 1 and not any(
                 re.match(r"^\|[\s:\-\|]+\|$", ln) for ln in table_lines
@@ -496,20 +740,15 @@ def run_chunk_smoke_tests(
                     )
                     break
 
-        # 5. Size bounds check
-        if has_table:
-            if max_table_size is not None and len(text) > max_table_size + 250:
-                warnings.append(
-                    f"OVERSIZED_TABLE_CHUNK (chunk {idx + 1}/{total_docs}, len={len(text)} > {max_table_size + 250})"
-                )
-        elif len(text) > chunk_size + 250:
+        # 5. Size bounds check (every embedded `page_content` must fit MiniLM's token window)
+        if len(text) > chunk_size + 250:
             warnings.append(
-                f"OVERSIZED_PROSE_CHUNK (chunk {idx + 1}/{total_docs}, len={len(text)} > {chunk_size + 250})"
+                f"OVERSIZED_EMBED_CHUNK (chunk {idx + 1}/{total_docs}, len={len(text)} > {chunk_size + 250})"
             )
 
-        total_chunk_non_ws += len(re.sub(r"\s+", "", text))
+        total_chunk_non_ws += len(re.sub(r"\s+", "", validation_text))
 
-    # 6. Content retention check (ensures splitting did not drop text)
+    # 6. Content retention check (ensures splitting + KV table storage did not drop text)
     source_non_ws = len(re.sub(r"\s+", "", source_content))
     if source_non_ws > 0 and total_chunk_non_ws < int(source_non_ws * 0.85):
         warnings.append(
@@ -528,18 +767,19 @@ def get_batch_chunks(
     db_path: str = DB_PATH,
     chunk_size: int = 1000,
     chunk_overlap: int = 150,
-    max_table_size: int | None = None,
     seed: int | None = None,
+    persist_tables: bool = True,
 ) -> list[Document]:
     """
-    Load all cached wiki pages from SQLite, parse, chunk, and run smoke tests
-    across the corpus, logging any anomalies to `CHUNK_LOG_PATH`.
+    Load all cached wiki pages from SQLite, parse, chunk, persist oversized tables
+    into `table_store`, and run smoke tests across the corpus.
     """
     logger = setup_chunk_error_logger()
     titles = get_all_db_titles(db_path=db_path, limit=limit, seed=seed)
     print(f"[*] Loaded {len(titles)} titles directly from {db_path} for batch chunking.\n")
 
     all_documents: list[Document] = []
+    all_table_records: list[dict] = []
     seen_chunk_ids: set[str] = set()
     pages_chunked = 0
     pages_skipped = 0
@@ -564,23 +804,27 @@ def get_batch_chunks(
                 pages_skipped += 1
                 continue
 
+            page_tables: list[dict] = []
             docs = chunk_page(
                 page_data,
                 chunk_size=chunk_size,
                 chunk_overlap=chunk_overlap,
-                max_table_size=max_table_size,
+                table_records=page_tables,
             )
+            page_table_lookup = {r["table_id"]: r["table_markdown"] for r in page_tables}
+
             warnings = run_chunk_smoke_tests(
                 page_data=page_data,
                 docs=docs,
                 logger=logger,
                 chunk_size=chunk_size,
-                max_table_size=max_table_size,
                 seen_chunk_ids=seen_chunk_ids,
+                table_lookup=page_table_lookup,
             )
 
             pages_chunked += 1
             all_documents.extend(docs)
+            all_table_records.extend(page_tables)
 
             if warnings:
                 pages_with_warnings += 1
@@ -591,18 +835,21 @@ def get_batch_chunks(
             status = f"WARN ({len(warnings)} issues logged)" if warnings else "PASS"
             print(
                 f"[+] ({idx}/{len(titles)}) {page_data['title']} "
-                f"| Chunks: {len(docs)} (chars: {len_summary}) | Smoke Test: {status}"
+                f"| Chunks: {len(docs)} (kv_tables: {len(page_tables)}, chars: {len_summary}) | Smoke Test: {status}"
             )
+
+    if persist_tables and all_table_records:
+        save_table_kv_store(all_table_records, db_path=db_path)
 
     all_lengths = [len(d.page_content) for d in all_documents]
     print("\n" + "=" * 80)
     print(
         f"CHUNK BATCH COMPLETE: {pages_chunked} pages chunked ({pages_skipped} skipped) "
-        f"-> {len(all_documents)} total chunks."
+        f"-> {len(all_documents)} total chunks ({len(all_table_records)} KV tables stored)."
     )
     if all_lengths:
         print(
-            f"CHUNK CHAR STATS: Min: {min(all_lengths)} | "
+            f"EMBED CHUNK CHAR STATS: Min: {min(all_lengths)} | "
             f"Avg: {sum(all_lengths) // len(all_lengths)} | Max: {max(all_lengths)}"
         )
     print(
@@ -619,22 +866,23 @@ def inspect_page_chunks(
     db_path: str = DB_PATH,
     chunk_size: int = 1000,
     chunk_overlap: int = 150,
-    max_table_size: int | None = None,
     force_refresh: bool = False,
     show_parsed: bool = False,
 ) -> list[Document]:
-    """Load, parse, chunk, and print all chunks for a single wiki page."""
+    """Load, parse, chunk, and print all chunks (and any KV table previews) for a single wiki page."""
     page_data = get_single_page(title, db_path=db_path, force_refresh=force_refresh)
     if not page_data:
         print(f"[!] Could not load or parse page '{title}'.")
         return []
 
+    page_tables: list[dict] = []
     docs = chunk_page(
         page_data,
         chunk_size=chunk_size,
         chunk_overlap=chunk_overlap,
-        max_table_size=max_table_size,
+        table_records=page_tables,
     )
+    table_lookup = {r["table_id"]: r["table_markdown"] for r in page_tables}
     lengths = [len(d.page_content) for d in docs]
 
     print("=" * 80)
@@ -642,7 +890,7 @@ def inspect_page_chunks(
     print(f"URL : {page_data['url']}")
     if lengths:
         print(
-            f"CHUNKS: {len(docs)} total | Chars Min: {min(lengths)} | "
+            f"CHUNKS: {len(docs)} total ({len(page_tables)} KV tables) | Chars Min: {min(lengths)} | "
             f"Avg: {sum(lengths) // len(lengths)} | Max: {max(lengths)}"
         )
     print("=" * 80)
@@ -656,10 +904,14 @@ def inspect_page_chunks(
     for doc in docs:
         idx = doc.metadata["chunk_index"]
         total = doc.metadata["total_chunks"]
-        print(f"\n--- CHUNK {idx + 1}/{total} (chars={len(doc.page_content)}) ---")
+        print(f"\n--- CHUNK {idx + 1}/{total} (embed_chars={len(doc.page_content)}) ---")
         print(f"Metadata: {doc.metadata}")
         print("-" * 40)
         print(doc.page_content)
+        if doc.metadata.get("is_table") and doc.metadata.get("table_id") in table_lookup:
+            full_md = table_lookup[doc.metadata["table_id"]]
+            print(f"\n[KV STORE VALUE -> table_id='{doc.metadata['table_id']}', full_chars={len(full_md)}]")
+            print(full_md[:400] + ("\n... [truncated preview]" if len(full_md) > 400 else ""))
 
     print("\n" + "=" * 80)
     return docs
@@ -694,7 +946,6 @@ def inspect_logged_errors(
     db_path: str = DB_PATH,
     chunk_size: int = 1000,
     chunk_overlap: int = 150,
-    max_table_size: int | None = None,
     show_parsed: bool = True,
 ) -> None:
     """
@@ -720,7 +971,6 @@ def inspect_logged_errors(
             db_path=db_path,
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
-            max_table_size=max_table_size,
             force_refresh=False,
             show_parsed=show_parsed,
         )
@@ -775,7 +1025,6 @@ if __name__ == "__main__":
             db_path=args.db_path,
             chunk_size=1000,
             chunk_overlap=150,
-            max_table_size=None,
             show_parsed=not args.no_parsed,
         )
     elif args.title:
@@ -785,7 +1034,6 @@ if __name__ == "__main__":
             db_path=args.db_path,
             chunk_size=1000,
             chunk_overlap=150,
-            max_table_size=None,
             force_refresh=False,
             show_parsed=False,
         )
@@ -795,5 +1043,5 @@ if __name__ == "__main__":
             db_path=args.db_path,
             chunk_size=1000,
             chunk_overlap=150,
-            max_table_size=None,
+            persist_tables=True,
         )

@@ -317,7 +317,7 @@ def parse_raw_html(raw_page, min_content_chars=150):
             "form", ".calculator", ".jcConfig", ".jcOutput",
             "[id$='CalcForm']", "[id$='CalcResult']",
             ".mw-collapsible-toggle", ".table-vedbuttons", ".nomobile",
-            ".sbte-clock", "[class*='sbte-clock']"
+            ".sbte-clock", "[class*='sbte-clock']", ".partialLoaded"
         ]
         for element in soup.select(", ".join(unwanted_selectors)):
             element.decompose()
@@ -487,11 +487,11 @@ def parse_raw_html(raw_page, min_content_chars=150):
             if mtd_texts:
                 mtr.replace_with(soup.new_string("\n  • " + " : ".join(mtd_texts)))
 
-        # Strip out History, Trivia, Navigation, and Calculator sections
+        # Strip out uninformative sections
         unwanted_sections = {
             "history", "trivia", "navigation", "references",
             "gallery", "external links", "dialogue", "profit tables",
-            "interface", "items", "calculator"
+            "interface", "items", "calculator", "search"
         }
 
         for heading in soup.find_all(["h2", "h3", "h4"]):
@@ -792,6 +792,10 @@ def parse_raw_html(raw_page, min_content_chars=150):
                     for br in cell.find_all("br"):
                         br.replace_with("\n")
 
+                    # Preserve word boundaries between adjacent block/flex children.
+                    for block in cell.find_all(["div", "p"]):
+                        block.insert_before(" ")
+
                     cell_text = cell.get_text()
                     lines = [line.strip() for line in cell_text.splitlines() if line.strip()]
                     clean_cell_text = " <br> ".join(lines).replace("|", "\\|")
@@ -868,7 +872,16 @@ def parse_raw_html(raw_page, min_content_chars=150):
         ignored_exact_lines = {
             "loading calculator...",
             "if the calculator fails to load up, please report to an administrator.",
+            "search script not loaded yet.",
+            "• tab 1",
         }
+        # Edge case handling
+        hex_raw_prefix = "{{CommandPageRow|command=/thehex /hecks /hex|"
+        hex_table_lines = [
+            "| /thehex <br> /hecks <br> /hex |",
+            "| --- |",
+            "| Opens the Hex menu. Condition: Only with Cookie Buff and Prosperous Museum Rank |",
+        ]
         clean_lines = []
         for raw_line in clean_text.splitlines():
             line = raw_line.strip()
@@ -877,6 +890,12 @@ def parse_raw_html(raw_page, min_content_chars=150):
                     clean_lines.append("")
                 continue
             if line.lower() in ignored_exact_lines:
+                continue
+            if line.startswith(hex_raw_prefix):
+                if clean_lines and clean_lines[-1] != "":
+                    clean_lines.append("")
+                clean_lines.extend(hex_table_lines)
+                clean_lines.append("")
                 continue
             is_structural = line.startswith(("#", "**", "•", "|", ">"))
             if not is_structural and len(line) < 10:
