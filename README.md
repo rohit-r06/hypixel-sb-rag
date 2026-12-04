@@ -11,11 +11,11 @@ Skyblock is a MMORPG that focuses on spending hours at a time for incremental up
 I opted to make this project as lightweight as possible since I didn't have a lot of storage on my computer and I didn't want a slow program. It should be something that eventually can be ported as a mod in Java into the game so that I can query the system from within the game at rapid speed.
 
 ## Key Features
-- Incremental MediaWiki Crawler (`scraper_ingest.py`): Scrapes information from the official SkyBlock Wiki at periods to account for updating information with the most recent
-- Cache raw wiki content locally in SQLite (`wiki_cache.db`) for change detection to only re-download modified pages
+- Incremental MediaWiki Crawler (`scraper.py`): Scrapes information from the official SkyBlock Wiki at periods to account for updating information with the most recent
+- Cache raw wiki content locally in SQLite (`hypixel_cache.db`) for change detection to only re-download modified pages
 - Parse information into structured text and chunk with `RecursiveCharacterTextSplitter` to preserve granular information
 - Generates embeddings (GPU-accelerated) using `all-MiniLM-L6-v2` and stores in ChromaDB
-- Queries a local Qwen 2.5:3b instance running locally via Ollama
+- Queries a local `Qwen 2.5:3b` instance running locally via Ollama
 - Retrieves top 4 relevant chunks with metadata
 - Enforces strict context grounding with system prompt-outputting markdown tables/lists and graceful fallback if missing context
 
