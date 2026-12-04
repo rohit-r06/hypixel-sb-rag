@@ -56,22 +56,35 @@ def init_table_store(db_path: str = DB_PATH) -> None:
         """)
 
 
-def save_table_kv_store(table_records: list[dict], db_path: str = DB_PATH) -> None:
-    if not table_records:
+def clear_page_tables(page_ids: list[int], db_path: str = DB_PATH) -> None:
+    if not page_ids:
         return
     init_table_store(db_path)
+    unique_ids = sorted({int(pid) for pid in page_ids})
+    placeholders = ", ".join("?" for _ in unique_ids)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(f"DELETE FROM table_store WHERE page_id IN ({placeholders})", unique_ids)
+
+
+def save_table_kv_store(
+    table_records: list[dict],
+    db_path: str = DB_PATH,
+    cleared_page_ids: list[int] | None = None,
+) -> None:
+    init_table_store(db_path)
+    ids_to_clear = set(cleared_page_ids or [])
+    ids_to_clear.update(int(r["page_id"]) for r in table_records)
+    if ids_to_clear:
+        clear_page_tables(list(ids_to_clear), db_path=db_path)
+
+    if not table_records:
+        return
+
     with sqlite3.connect(db_path) as conn:
         conn.executemany(
             """
             INSERT INTO table_store (table_id, page_id, revid, title, section, table_markdown, created_at)
             VALUES (:table_id, :page_id, :revid, :title, :section, :table_markdown, CURRENT_TIMESTAMP)
-            ON CONFLICT(table_id) DO UPDATE SET
-                page_id = excluded.page_id,
-                revid = excluded.revid,
-                title = excluded.title,
-                section = excluded.section,
-                table_markdown = excluded.table_markdown,
-                created_at = CURRENT_TIMESTAMP
             """,
             table_records,
         )
@@ -203,17 +216,27 @@ def _merge_infobox_sections(header_docs: list[Document], max_chars: int) -> list
 
 
 _LIST_ITEM_RE = re.compile(r"^(?:[-*•]|\d+[.)])\s+(.+)$")
+_TABLE_SEP_RE = re.compile(r"^\|[\s:\-\|]+\|$")
+
+
+def _count_table_cols(row: str) -> int:
+    unescaped = re.sub(r"\\\|", "", row.strip())
+    return max(1, unescaped.count("|") - 1)
 
 
 def _split_blocks(section_text: str) -> list[tuple[str, str]]:
     """
-    Separate a section into ordered ('prose', text), ('list', text), and ('table', text) blocks.
+    Separate a section into ordered ('prose', text), ('list', text), and ('table', text) blocks,
+    splitting adjacent Markdown tables whenever column counts change or a new table header starts.
     """
     blocks: list[tuple[str, str]] = []
     current_lines: list[str] = []
     current_type: str | None = None
+    current_table_cols: int | None = None
+    current_table_has_sep = False
 
-    for line in section_text.splitlines():
+    lines = section_text.splitlines()
+    for idx, line in enumerate(lines):
         stripped = line.strip()
         if not stripped:
             if current_lines:
@@ -223,6 +246,8 @@ def _split_blocks(section_text: str) -> list[tuple[str, str]]:
                         blocks.append(("table", block_text))
                     current_lines = []
                     current_type = None
+                    current_table_cols = None
+                    current_table_has_sep = False
                 else:
                     current_lines.append(line)
             continue
@@ -239,9 +264,38 @@ def _split_blocks(section_text: str) -> list[tuple[str, str]]:
         else:
             line_type = "prose"
 
+        if current_type == "table" and line_type == "table":
+            cols = _count_table_cols(stripped)
+            is_sep = bool(_TABLE_SEP_RE.match(stripped))
+            next_stripped = lines[idx + 1].strip() if idx + 1 < len(lines) else ""
+            starts_new_table = (
+                (current_table_cols is not None and cols != current_table_cols)
+                or (
+                    current_table_has_sep
+                    and not is_sep
+                    and bool(_TABLE_SEP_RE.match(next_stripped))
+                )
+            )
+            if starts_new_table:
+                block_text = "\n".join(current_lines).strip()
+                if block_text:
+                    blocks.append(("table", block_text))
+                current_lines = [line]
+                current_table_cols = cols
+                current_table_has_sep = is_sep
+                continue
+
+            current_lines.append(line)
+            if is_sep:
+                current_table_has_sep = True
+            continue
+
         if current_type is None:
             current_type = line_type
             current_lines.append(line)
+            if line_type == "table":
+                current_table_cols = _count_table_cols(stripped)
+                current_table_has_sep = bool(_TABLE_SEP_RE.match(stripped))
         elif line_type == current_type:
             current_lines.append(line)
         else:
@@ -250,6 +304,12 @@ def _split_blocks(section_text: str) -> list[tuple[str, str]]:
                 blocks.append((current_type, block_text))
             current_type = line_type
             current_lines = [line]
+            if line_type == "table":
+                current_table_cols = _count_table_cols(stripped)
+                current_table_has_sep = bool(_TABLE_SEP_RE.match(stripped))
+            else:
+                current_table_cols = None
+                current_table_has_sep = False
 
     if current_lines:
         block_text = "\n".join(current_lines).strip()
@@ -316,11 +376,29 @@ def _build_table_semantic_key(
     Build a dense, MiniLM-sized semantic summary of an oversized Markdown table
     (headings, caption, column names, row count, and boundary rows) for vector indexing.
     """
-    rows = [r.strip() for r in table_text.splitlines() if r.strip()]
+    card_summary = ""
+    target_table = table_text.strip()
+
+    sub_tables = [t.strip() for t in target_table.split("\n\n") if t.strip()]
+    if (
+        len(sub_tables) == 2
+        and _count_table_cols(sub_tables[0].splitlines()[0]) == 1
+        and _count_table_cols(sub_tables[1].splitlines()[0]) > 1
+    ):
+        card_rows = [
+            r.strip().strip("|").strip()
+            for r in sub_tables[0].splitlines()
+            if r.strip() and not _TABLE_SEP_RE.match(r.strip())
+        ]
+        if card_rows:
+            card_summary = re.sub(r"\s*<br>\s*", "; ", " | ".join(card_rows))
+        target_table = sub_tables[1]
+
+    rows = [r.strip() for r in target_table.splitlines() if r.strip()]
     if not rows:
         return header_prefix[:max_chars]
 
-    has_separator = len(rows) > 1 and bool(re.match(r"^\|[\s:\-\|]+\|$", rows[1]))
+    has_separator = len(rows) > 1 and bool(_TABLE_SEP_RE.match(rows[1]))
     header_end = 2 if has_separator else 1
     if (
         has_separator
@@ -333,7 +411,7 @@ def _build_table_semantic_key(
     header_rows = rows[:header_end]
     data_rows = [
         r for r in rows[header_end:]
-        if not re.match(r"^\|[\s:\-\|]+\|$", r)
+        if not _TABLE_SEP_RE.match(r)
     ]
 
     banner_title = ""
@@ -352,6 +430,8 @@ def _build_table_semantic_key(
     parts: list[str] = []
     if header_prefix:
         parts.append(header_prefix.strip())
+    if card_summary:
+        parts.append(card_summary)
 
     table_label = f"Table: {banner_title}" if banner_title else "Table"
     parts.append(f"{table_label} ({len(data_rows)} rows)")
@@ -456,6 +536,28 @@ def chunk_page(
             continue
 
         blocks = _split_blocks(body_without_header)
+
+        # Coalesce a 1-column stat/header card with the data table immediately following it
+        coalesced_blocks: list[tuple[str, str]] = []
+        i = 0
+        while i < len(blocks):
+            b_type, b_text = blocks[i]
+            if (
+                b_type == "table"
+                and i + 1 < len(blocks)
+                and blocks[i + 1][0] == "table"
+                and len(b_text) <= 350
+            ):
+                first_row = b_text.splitlines()[0].strip()
+                next_first_row = blocks[i + 1][1].splitlines()[0].strip()
+                if _count_table_cols(first_row) == 1 and _count_table_cols(next_first_row) > 1:
+                    combined_table = f"{b_text}\n\n{blocks[i + 1][1]}"
+                    coalesced_blocks.append(("table", combined_table))
+                    i += 2
+                    continue
+            coalesced_blocks.append((b_type, b_text))
+            i += 1
+        blocks = coalesced_blocks
 
         # Merge short pre-table / pre-list captions into the block header prefix
         merged_blocks: list[tuple[str, str, str, str]] = []
@@ -622,20 +724,6 @@ def chunk_pages(
 
 
 # === SMOKE TESTS & LOGGING ===
-def setup_chunk_error_logger(log_path: str = CHUNK_LOG_PATH) -> logging.Logger:
-    logger = logging.getLogger("chunk_smoke_tests")
-    logger.setLevel(logging.WARNING)
-    if not logger.handlers:
-        handler = logging.FileHandler(log_path, mode="w", encoding="utf-8")
-        formatter = logging.Formatter(
-            "%(asctime)s | %(levelname)s | %(message)s",
-            datefmt="%Y-%m-%d %H:%M:%S",
-        )
-        handler.setFormatter(formatter)
-        logger.addHandler(handler)
-    return logger
-
-
 def run_chunk_smoke_tests(
     page_data: dict,
     docs: list[Document],
@@ -658,6 +746,7 @@ def run_chunk_smoke_tests(
 
     total_docs = len(docs)
     total_chunk_non_ws = 0
+    referenced_table_ids: set[str] = set()
 
     for idx, doc in enumerate(docs):
         text = doc.page_content
@@ -693,54 +782,62 @@ def run_chunk_smoke_tests(
         if not non_header_lines:
             warnings.append(f"HEADER_ONLY_CHUNK (chunk {idx + 1}/{total_docs}): no body text")
 
-        # Resolve full Markdown table if this chunk is an offloaded table key
-        is_offloaded_table = bool(meta.get("is_table")) and bool(meta.get("table_id"))
-        full_table_md = (
-            table_lookup.get(str(meta["table_id"]), "")
-            if (is_offloaded_table and table_lookup)
-            else ""
-        )
-        if is_offloaded_table and table_lookup is not None and not full_table_md:
+        # 4. KV table metadata, hydration & semantic key checks
+        is_table_flag = bool(meta.get("is_table"))
+        raw_table_id = str(meta.get("table_id") or "")
+        if is_table_flag != bool(raw_table_id):
             warnings.append(
-                f"MISSING_KV_TABLE (chunk {idx + 1}/{total_docs}): table_id='{meta.get('table_id')}'"
+                f"INCONSISTENT_TABLE_METADATA (chunk {idx + 1}/{total_docs}): "
+                f"is_table={is_table_flag}, table_id='{raw_table_id}'"
             )
+
+        is_offloaded_table = is_table_flag and bool(raw_table_id)
+        full_table_md = ""
+        if is_offloaded_table:
+            referenced_table_ids.add(raw_table_id)
+            if table_lookup is not None:
+                full_table_md = table_lookup.get(raw_table_id, "")
+                if not full_table_md:
+                    warnings.append(
+                        f"MISSING_KV_TABLE (chunk {idx + 1}/{total_docs}): table_id='{raw_table_id}'"
+                    )
+                elif len(text) >= len(full_table_md):
+                    warnings.append(
+                        f"UNCOMPRESSED_SEMANTIC_KEY (chunk {idx + 1}/{total_docs}): "
+                        f"key_len={len(text)} >= full_table_len={len(full_table_md)}"
+                    )
 
         validation_text = full_table_md if full_table_md else text
 
-        # 4. Markdown table column consistency & separator presence (evaluated per contiguous table)
-        tables: list[list[str]] = []
-        current_table: list[str] = []
-        for ln in validation_text.splitlines():
-            stripped = ln.strip()
-            if stripped.startswith("|") and stripped.endswith("|"):
-                current_table.append(stripped)
-            elif current_table:
-                tables.append(current_table)
-                current_table = []
-        if current_table:
-            tables.append(current_table)
+        # 5. Markdown table column consistency & separator presence (aligned with _split_blocks)
+        tables = [
+            blk_text.splitlines()
+            for blk_type, blk_text in _split_blocks(validation_text)
+            if blk_type == "table"
+        ]
 
         for t_idx, table_lines in enumerate(tables, start=1):
             if len(table_lines) > 1 and not any(
-                re.match(r"^\|[\s:\-\|]+\|$", ln) for ln in table_lines
+                _TABLE_SEP_RE.match(ln.strip()) for ln in table_lines
             ):
                 warnings.append(
-                    f"TABLE_MISSING_SEPARATOR (chunk {idx + 1}/{total_docs}, table {t_idx}): table lacks header separator"
+                    f"TABLE_MISSING_SEPARATOR (chunk {idx + 1}/{total_docs}, table {t_idx}): "
+                    f"table lacks header separator"
                 )
 
             expected_cols = None
             for t_row in table_lines:
-                unescaped = re.sub(r"\\\|", "", t_row)
-                cols = unescaped.count("|") - 1
+                cols = _count_table_cols(t_row)
                 if expected_cols is None:
                     expected_cols = cols
                 elif cols != expected_cols:
                     warnings.append(
-                        f"BROKEN_MD_TABLE (chunk {idx + 1}/{total_docs}, table {t_idx}): expected {expected_cols} cols, got {cols}"
+                        f"BROKEN_MD_TABLE (chunk {idx + 1}/{total_docs}, table {t_idx}): "
+                        f"expected {expected_cols} cols, got {cols}"
                     )
                     break
 
-        # 5. Size bounds check (every embedded `page_content` must fit MiniLM's token window)
+        # 6. Size bounds check (every embedded `page_content` must fit MiniLM's token window)
         if len(text) > chunk_size + 250:
             warnings.append(
                 f"OVERSIZED_EMBED_CHUNK (chunk {idx + 1}/{total_docs}, len={len(text)} > {chunk_size + 250})"
@@ -748,7 +845,13 @@ def run_chunk_smoke_tests(
 
         total_chunk_non_ws += len(re.sub(r"\s+", "", validation_text))
 
-    # 6. Content retention check (ensures splitting + KV table storage did not drop text)
+    # 7. Orphaned KV store check
+    if table_lookup:
+        orphaned_ids = sorted(set(table_lookup.keys()) - referenced_table_ids)
+        for orphan_id in orphaned_ids:
+            warnings.append(f"ORPHANED_KV_TABLE: table_id='{orphan_id}' not referenced by any chunk")
+
+    # 8. Content retention check (ensures splitting + KV table storage did not drop text)
     source_non_ws = len(re.sub(r"\s+", "", source_content))
     if source_non_ws > 0 and total_chunk_non_ws < int(source_non_ws * 0.85):
         warnings.append(
@@ -774,12 +877,27 @@ def get_batch_chunks(
     Load all cached wiki pages from SQLite, parse, chunk, persist oversized tables
     into `table_store`, and run smoke tests across the corpus.
     """
-    logger = setup_chunk_error_logger()
+    logger = logging.getLogger("chunk_smoke_tests")
+    logger.setLevel(logging.WARNING)
+    logger.propagate = False
+    for existing in list(logger.handlers):
+        logger.removeHandler(existing)
+        existing.close()
+
+    file_handler = logging.FileHandler(CHUNK_LOG_PATH, mode="w", encoding="utf-8")
+    file_handler.setFormatter(
+        logging.Formatter(
+            "%(asctime)s | %(levelname)s | %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+    )
+    logger.addHandler(file_handler)
     titles = get_all_db_titles(db_path=db_path, limit=limit, seed=seed)
     print(f"[*] Loaded {len(titles)} titles directly from {db_path} for batch chunking.\n")
 
     all_documents: list[Document] = []
     all_table_records: list[dict] = []
+    chunked_page_ids: list[int] = []
     seen_chunk_ids: set[str] = set()
     pages_chunked = 0
     pages_skipped = 0
@@ -823,6 +941,7 @@ def get_batch_chunks(
             )
 
             pages_chunked += 1
+            chunked_page_ids.append(int(page_data["page_id"]))
             all_documents.extend(docs)
             all_table_records.extend(page_tables)
 
@@ -838,8 +957,12 @@ def get_batch_chunks(
                 f"| Chunks: {len(docs)} (kv_tables: {len(page_tables)}, chars: {len_summary}) | Smoke Test: {status}"
             )
 
-    if persist_tables and all_table_records:
-        save_table_kv_store(all_table_records, db_path=db_path)
+    if persist_tables:
+        save_table_kv_store(
+            all_table_records,
+            db_path=db_path,
+            cleared_page_ids=chunked_page_ids,
+        )
 
     all_lengths = [len(d.page_content) for d in all_documents]
     print("\n" + "=" * 80)
