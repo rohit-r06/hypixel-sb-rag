@@ -1,0 +1,267 @@
+"""
+Author: RR
+Purpose:
+- Generate GPU-accelerated MiniLM embeddings from chunker.py Documents
+- Upsert chunks and metadata into a persistent local ChromaDB vector store
+- Provide a retrieval helper that hydrates KV-offloaded tables via SQLite
+"""
+import argparse
+import time
+from pathlib import Path
+
+import chromadb
+import numpy as np
+import torch
+from langchain_core.documents import Document
+from sentence_transformers import SentenceTransformer
+
+from chunker import DB_PATH, get_batch_chunks, resolve_table_chunks
+
+CHROMA_PATH = "chroma_db"
+COLLECTION_NAME = "hypixel_skyblock_wiki"
+EMBED_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+
+
+def get_device() -> str:
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def load_embedding_model(
+    model_name: str = EMBED_MODEL_NAME,
+    device: str | None = None,
+) -> SentenceTransformer:
+    target_device = device or get_device()
+    print(f"[*] Loading embedding model '{model_name}' on device: {target_device}")
+    return SentenceTransformer(model_name, device=target_device)
+
+
+def get_chroma_collection(
+    chroma_path: str = CHROMA_PATH,
+    collection_name: str = COLLECTION_NAME,
+) -> chromadb.Collection:
+    Path(chroma_path).mkdir(parents=True, exist_ok=True)
+    client = chromadb.PersistentClient(path=chroma_path)
+    return client.get_or_create_collection(
+        name=collection_name,
+        metadata={"hnsw:space": "cosine"},
+    )
+
+
+def _prune_stale_chunks(
+    collection: chromadb.Collection,
+    valid_chunk_ids: set[str],
+    batch_size: int = 2000,
+) -> int:
+    """
+    Remove vectors from ChromaDB whose chunk_id no longer exists in the latest
+    corpus (e.g. when a wiki page's revid updates and old chunks are superseded).
+    """
+    existing = collection.get(include=[])
+    existing_ids = set(existing.get("ids", []))
+    stale_ids = sorted(existing_ids - valid_chunk_ids)
+
+    if not stale_ids:
+        return 0
+
+    for i in range(0, len(stale_ids), batch_size):
+        collection.delete(ids=stale_ids[i : i + batch_size])
+
+    return len(stale_ids)
+
+
+def build_vector_index(
+    db_path: str = DB_PATH,
+    chroma_path: str = CHROMA_PATH,
+    collection_name: str = COLLECTION_NAME,
+    model_name: str = EMBED_MODEL_NAME,
+    chunk_size: int = 1000,
+    chunk_overlap: int = 150,
+    embed_batch_size: int = 128,
+    upsert_batch_size: int = 2000,
+    limit: int | None = None,
+) -> None:
+    """
+    Run the full ingestion-to-vector pipeline:
+    1. Chunk cached wiki pages & persist oversized tables to SQLite `table_store`.
+    2. Encode all chunks (prose, inline tables, and table semantic keys) with MiniLM.
+    3. Upsert vectors and metadata into ChromaDB and prune superseded chunk IDs.
+    """
+    start_time = time.perf_counter()
+
+    docs = get_batch_chunks(
+        limit=limit,
+        db_path=db_path,
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        persist_tables=True,
+    )
+    if not docs:
+        print("[!] No documents returned from chunker. Aborting embedding build.")
+        return
+
+    model = load_embedding_model(model_name=model_name)
+    collection = get_chroma_collection(
+        chroma_path=chroma_path,
+        collection_name=collection_name,
+    )
+
+    texts = [doc.page_content for doc in docs]
+    ids = [str(doc.metadata["chunk_id"]) for doc in docs]
+    metadatas = [dict(doc.metadata) for doc in docs]
+
+    print(f"\n[*] Encoding {len(texts)} chunks (batch_size={embed_batch_size})...")
+    embeddings = model.encode(
+        texts,
+        batch_size=embed_batch_size,
+        show_progress_bar=True,
+        convert_to_numpy=True,
+        normalize_embeddings=True,
+    )
+
+    # Guard against non-finite floats before ChromaDB ingestion
+    if not np.isfinite(embeddings).all():
+        embeddings = np.nan_to_num(embeddings, nan=0.0, posinf=0.0, neginf=0.0)
+
+    print(f"[*] Upserting {len(ids)} vectors into ChromaDB ('{chroma_path}/{collection_name}')...")
+    for i in range(0, len(ids), upsert_batch_size):
+        end = i + upsert_batch_size
+        collection.upsert(
+            ids=ids[i:end],
+            embeddings=embeddings[i:end].tolist(),
+            documents=texts[i:end],
+            metadatas=metadatas[i:end],
+        )
+
+    pruned_count = 0
+    if limit is None:
+        pruned_count = _prune_stale_chunks(collection, valid_chunk_ids=set(ids))
+
+    elapsed = time.perf_counter() - start_time
+    print("\n" + "=" * 80)
+    print(
+        f"VECTOR INDEX COMPLETE in {elapsed:.1f}s | "
+        f"Collection count: {collection.count()} chunks "
+        f"(pruned stale: {pruned_count})"
+    )
+    print("=" * 80)
+
+
+def retrieve_top_k(
+    query: str,
+    k: int = 4,
+    db_path: str = DB_PATH,
+    chroma_path: str = CHROMA_PATH,
+    collection_name: str = COLLECTION_NAME,
+    model: SentenceTransformer | None = None,
+    hydrate_tables: bool = True,
+) -> list[tuple[Document, float]]:
+    """
+    Query ChromaDB for top-k matching chunks, optionally hydrating KV-stored
+    tables from SQLite so the LLM receives complete Markdown tables.
+    """
+    embedder = model or load_embedding_model()
+    collection = get_chroma_collection(
+        chroma_path=chroma_path,
+        collection_name=collection_name,
+    )
+
+    query_vec = embedder.encode(
+        [query],
+        convert_to_numpy=True,
+        normalize_embeddings=True,
+    )[0].tolist()
+
+    results = collection.query(
+        query_embeddings=[query_vec],
+        n_results=k,
+        include=["documents", "metadatas", "distances"],
+    )
+
+    raw_docs: list[Document] = []
+    scores: list[float] = []
+
+    docs_list = results.get("documents", [[]])[0]
+    metas_list = results.get("metadatas", [[]])[0]
+    dists_list = results.get("distances", [[]])[0]
+
+    for text, meta, dist in zip(docs_list, metas_list, dists_list):
+        raw_docs.append(Document(page_content=text, metadata=dict(meta or {})))
+        # Cosine distance -> cosine similarity
+        scores.append(1.0 - float(dist))
+
+    final_docs = (
+        resolve_table_chunks(raw_docs, db_path=db_path)
+        if hydrate_tables
+        else raw_docs
+    )
+    return list(zip(final_docs, scores))
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Build ChromaDB vector index from cached Hypixel SkyBlock Wiki chunks."
+    )
+    parser.add_argument(
+        "--db-path",
+        default=DB_PATH,
+        help=f"Path to SQLite database (default: {DB_PATH}).",
+    )
+    parser.add_argument(
+        "--chroma-path",
+        default=CHROMA_PATH,
+        help=f"Directory for ChromaDB persistence (default: {CHROMA_PATH}).",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="Optional page limit for quick test runs.",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=128,
+        help="SentenceTransformer encoding batch size (default: 128).",
+    )
+    parser.add_argument(
+        "--query",
+        type=str,
+        default=None,
+        help="Run a test retrieval query instead of rebuilding the index.",
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=4,
+        help="Number of chunks to retrieve when using --query (default: 4).",
+    )
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+
+    if args.query:
+        hits = retrieve_top_k(
+            query=args.query,
+            k=args.top_k,
+            db_path=args.db_path,
+            chroma_path=args.chroma_path,
+            hydrate_tables=True,
+        )
+        print(f"\n[*] Top {len(hits)} hydrated results for: '{args.query}'\n")
+        for rank, (doc, score) in enumerate(hits, start=1):
+            print("=" * 80)
+            print(
+                f"RANK {rank} | Score: {score:.4f} | Title: {doc.metadata.get('title')} "
+                f"| Section: {doc.metadata.get('section')} | is_table: {doc.metadata.get('is_table')}"
+            )
+            print("-" * 80)
+            print(doc.page_content)
+    else:
+        build_vector_index(
+            db_path=args.db_path,
+            chroma_path=args.chroma_path,
+            embed_batch_size=args.batch_size,
+            limit=args.limit,
+        )

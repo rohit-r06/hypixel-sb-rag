@@ -219,8 +219,9 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# SQLite Databases
+# SQLite/ChromaDB Databases
 *.db
+chroma_db/
 
 # Debug files
 mtext_debug.txt
