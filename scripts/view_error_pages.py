@@ -11,7 +11,11 @@ import logging
 from pathlib import Path
 import re
 import sqlite3
-from scraper import DB_PATH, LOG_PATH, parse_raw_html, run_smoke_tests
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from hypixel_sb_rag.ingest.scraper import DB_PATH, LOG_PATH, parse_raw_html, run_smoke_tests
 
 
 def extract_page_ids_from_log(log_path=LOG_PATH):

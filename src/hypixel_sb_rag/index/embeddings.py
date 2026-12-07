@@ -6,8 +6,12 @@ Purpose:
 - Provide a retrieval helper that hydrates KV-offloaded tables via SQLite
 """
 import argparse
+import sys
 import time
 from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import chromadb
 import numpy as np
@@ -15,11 +19,17 @@ import torch
 from langchain_core.documents import Document
 from sentence_transformers import SentenceTransformer
 
-from chunker import DB_PATH, get_batch_chunks, resolve_table_chunks
+from hypixel_sb_rag.config import (
+    CHROMA_PATH,
+    CHUNK_OVERLAP,
+    CHUNK_SIZE,
+    DB_PATH,
+    EMBED_MODEL_NAME,
+    RETRIEVAL_TOP_K,
+)
+from hypixel_sb_rag.ingest.chunker import get_batch_chunks, resolve_table_chunks
 
-CHROMA_PATH = "chroma_db"
 COLLECTION_NAME = "hypixel_skyblock_wiki"
-EMBED_MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 
 
 def get_device() -> str:
@@ -74,8 +84,8 @@ def build_vector_index(
     chroma_path: str = CHROMA_PATH,
     collection_name: str = COLLECTION_NAME,
     model_name: str = EMBED_MODEL_NAME,
-    chunk_size: int = 1000,
-    chunk_overlap: int = 150,
+    chunk_size: int = CHUNK_SIZE,
+    chunk_overlap: int = CHUNK_OVERLAP,
     embed_batch_size: int = 128,
     upsert_batch_size: int = 2000,
     limit: int | None = None,
@@ -148,7 +158,7 @@ def build_vector_index(
 
 def retrieve_top_k(
     query: str,
-    k: int = 4,
+    k: int = RETRIEVAL_TOP_K,
     db_path: str = DB_PATH,
     chroma_path: str = CHROMA_PATH,
     collection_name: str = COLLECTION_NAME,
@@ -232,7 +242,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--top-k",
         type=int,
-        default=4,
+        default=RETRIEVAL_TOP_K,
         help="Number of chunks to retrieve when using --query (default: 4).",
     )
     return parser.parse_args()

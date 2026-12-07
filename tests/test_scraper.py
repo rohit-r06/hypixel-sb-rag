@@ -17,10 +17,10 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 
-SRC_ROOT = Path(__file__).resolve().parents[2]
+SRC_ROOT = Path(__file__).resolve().parents[1] / "src"
 sys.path.insert(0, str(SRC_ROOT))
 
-from main.ingest import scraper
+from hypixel_sb_rag.ingest import scraper
 
 
 class MockResponse:

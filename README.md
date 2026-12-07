@@ -11,13 +11,10 @@ Skyblock is a MMORPG that focuses on spending hours at a time for incremental up
 I opted to make this project as lightweight as possible since I didn't have a lot of storage on my computer and I didn't want a slow program. It should be something that eventually can be ported as a mod in Java into the game so that I can query the system from within the game at rapid speed.
 
 ## Key Features
-- Incremental MediaWiki Crawler (`scraper.py`): Scrapes information from the official SkyBlock Wiki at periods to account for updating information with the most recent
-- Cache raw wiki content locally in SQLite (`hypixel_cache.db`) for change detection to only re-download modified pages
+- Incremental MediaWiki crawler (`scraper.py`) and a local SQLite cache (`data/hypixel_cache.db`)
 - Parse information into structured text and chunk with `RecursiveCharacterTextSplitter` to preserve granular information
 - Generates embeddings (GPU-accelerated) using `all-MiniLM-L6-v2` and stores in ChromaDB
-- Queries a local `Qwen 2.5:3b` instance running locally via Ollama
-- Retrieves top 4 relevant chunks with metadata
-- Enforces strict context grounding with system prompt-outputting markdown tables/lists and graceful fallback if missing context
+- Retrieves the top four relevant chunks with metadata; Ollama-backed answer generation is the next stage
 
 ## Tech Stack
 - Language: Python
@@ -26,4 +23,30 @@ I opted to make this project as lightweight as possible since I didn't have a lo
 - Vector DB: ChromaDB
 - LLM Engine: Qwen 2.5:3b
 - Storage/Cache: SQLite3
+
+## Project Structure
+
+- `src/hypixel_sb_rag/ingest/`: wiki scraping and chunking
+- `src/hypixel_sb_rag/index/`: embeddings and ChromaDB indexing/retrieval
+- `src/hypixel_sb_rag/query/`: planned local RAG answer generation
+- `scripts/`: ad-hoc inspection and diagnostic tools
+- `tests/`: automated tests
+- `data/` and `logs/`: local state; both are gitignored
+
+## Running
+
+Run commands from the repository root:
+
+```bash
+python src/hypixel_sb_rag/ingest/scraper.py
+python src/hypixel_sb_rag/ingest/chunker.py
+python src/hypixel_sb_rag/index/embeddings.py
+python -m pytest
+```
+
+The package CLIs and inspection scripts also work when run by file path, for example:
+
+```bash
+python scripts/inspect_cache.py
+```
 

@@ -223,5 +223,9 @@ __marimo__/
 *.db
 chroma_db/
 
+# Local project data and logs
+/data/
+/logs/
+
 # Debug files
 mtext_debug.txt

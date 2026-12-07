@@ -1,7 +1,11 @@
 import os
 import sqlite3
+import sys
+from pathlib import Path
 
-DB_PATH = "hypixel_cache.db"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from hypixel_sb_rag.config import DB_PATH
 
 
 def inspect_cache(db_path=DB_PATH, preview_title=None):

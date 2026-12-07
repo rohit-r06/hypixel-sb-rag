@@ -9,7 +9,12 @@ Purpose:
 import argparse
 import logging
 import sqlite3
-from scraper import (
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from hypixel_sb_rag.ingest.scraper import (
     DB_PATH,
     fetch_raw_page,
     parse_raw_html,

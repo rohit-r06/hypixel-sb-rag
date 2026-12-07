@@ -11,14 +11,24 @@ import argparse
 import logging
 import re
 import sqlite3
+import sys
 from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from langchain_core.documents import Document
 from langchain_text_splitters import (
     MarkdownHeaderTextSplitter,
     RecursiveCharacterTextSplitter,
 )
-from scraper import (
+from hypixel_sb_rag.config import (
+    CHUNK_ERROR_LOG_PATH,
+    CHUNK_OVERLAP,
+    CHUNK_SIZE,
     DB_PATH,
+)
+from hypixel_sb_rag.ingest.scraper import (
     get_all_db_titles,
     get_cached_page,
     get_single_page,
@@ -26,7 +36,7 @@ from scraper import (
     should_ignore_title,
 )
 
-CHUNK_LOG_PATH = "potential_chunk_errors.log"
+CHUNK_LOG_PATH = CHUNK_ERROR_LOG_PATH
 
 
 HEADERS_TO_SPLIT_ON = [
@@ -470,8 +480,8 @@ def _build_table_semantic_key(
 
 def chunk_page(
     page_data: dict,
-    chunk_size: int = 1000,
-    chunk_overlap: int = 150,
+    chunk_size: int = CHUNK_SIZE,
+    chunk_overlap: int = CHUNK_OVERLAP,
     table_records: list[dict] | None = None,
 ) -> list[Document]:
     """
@@ -705,8 +715,8 @@ def chunk_page(
 
 def chunk_pages(
     pages: list[dict],
-    chunk_size: int = 1000,
-    chunk_overlap: int = 150,
+    chunk_size: int = CHUNK_SIZE,
+    chunk_overlap: int = CHUNK_OVERLAP,
     table_records: list[dict] | None = None,
 ) -> list[Document]:
     """Batch-chunk a list of parsed page dictionaries into LangChain Documents."""
@@ -728,7 +738,7 @@ def run_chunk_smoke_tests(
     page_data: dict,
     docs: list[Document],
     logger: logging.Logger,
-    chunk_size: int = 1000,
+    chunk_size: int = CHUNK_SIZE,
     seen_chunk_ids: set[str] | None = None,
     table_lookup: dict[str, str] | None = None,
 ) -> list[str]:
@@ -868,8 +878,8 @@ def run_chunk_smoke_tests(
 def get_batch_chunks(
     limit: int | None = None,
     db_path: str = DB_PATH,
-    chunk_size: int = 1000,
-    chunk_overlap: int = 150,
+    chunk_size: int = CHUNK_SIZE,
+    chunk_overlap: int = CHUNK_OVERLAP,
     seed: int | None = None,
     persist_tables: bool = True,
 ) -> list[Document]:
@@ -884,6 +894,7 @@ def get_batch_chunks(
         logger.removeHandler(existing)
         existing.close()
 
+    Path(CHUNK_LOG_PATH).parent.mkdir(parents=True, exist_ok=True)
     file_handler = logging.FileHandler(CHUNK_LOG_PATH, mode="w", encoding="utf-8")
     file_handler.setFormatter(
         logging.Formatter(
@@ -987,8 +998,8 @@ def get_batch_chunks(
 def inspect_page_chunks(
     title: str,
     db_path: str = DB_PATH,
-    chunk_size: int = 1000,
-    chunk_overlap: int = 150,
+    chunk_size: int = CHUNK_SIZE,
+    chunk_overlap: int = CHUNK_OVERLAP,
     force_refresh: bool = False,
     show_parsed: bool = False,
 ) -> list[Document]:
@@ -1067,8 +1078,8 @@ def extract_logged_error_pages(log_path: str = CHUNK_LOG_PATH) -> dict[str, list
 def inspect_logged_errors(
     log_path: str = CHUNK_LOG_PATH,
     db_path: str = DB_PATH,
-    chunk_size: int = 1000,
-    chunk_overlap: int = 150,
+    chunk_size: int = CHUNK_SIZE,
+    chunk_overlap: int = CHUNK_OVERLAP,
     show_parsed: bool = True,
 ) -> None:
     """
@@ -1146,8 +1157,8 @@ if __name__ == "__main__":
         inspect_logged_errors(
             log_path=args.log_path,
             db_path=args.db_path,
-            chunk_size=1000,
-            chunk_overlap=150,
+            chunk_size=CHUNK_SIZE,
+            chunk_overlap=CHUNK_OVERLAP,
             show_parsed=not args.no_parsed,
         )
     elif args.title:
@@ -1155,8 +1166,8 @@ if __name__ == "__main__":
         inspect_page_chunks(
             title=page_to_inspect,
             db_path=args.db_path,
-            chunk_size=1000,
-            chunk_overlap=150,
+            chunk_size=CHUNK_SIZE,
+            chunk_overlap=CHUNK_OVERLAP,
             force_refresh=False,
             show_parsed=False,
         )
@@ -1164,7 +1175,7 @@ if __name__ == "__main__":
         get_batch_chunks(
             limit=args.limit,
             db_path=args.db_path,
-            chunk_size=1000,
-            chunk_overlap=150,
+            chunk_size=CHUNK_SIZE,
+            chunk_overlap=CHUNK_OVERLAP,
             persist_tables=True,
         )

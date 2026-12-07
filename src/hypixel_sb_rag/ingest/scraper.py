@@ -11,15 +11,22 @@ import logging
 import random
 import re
 import sqlite3
+import sys
 import time
 import unicodedata
+from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 from curl_cffi import requests
 from bs4 import BeautifulSoup
 from urllib.parse import quote, urlencode
 
+from hypixel_sb_rag.config import DB_PATH, ERROR_LOG_PATH
+
 API_URL = "https://hypixelskyblock.minecraft.wiki/api.php"
-DB_PATH = "hypixel_cache.db"
-LOG_PATH = "potential_errors.log"
+LOG_PATH = ERROR_LOG_PATH
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
@@ -27,6 +34,7 @@ HEADERS = {
 
 # === DATABASE LEVEL ===
 def init_db(db_path=DB_PATH):
+    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(db_path) as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS pages (
@@ -962,6 +970,7 @@ def setup_error_logger(log_path=LOG_PATH):
     logger = logging.getLogger("wiki_smoke_tests")
     logger.setLevel(logging.WARNING)
     if not logger.handlers:
+        Path(log_path).parent.mkdir(parents=True, exist_ok=True)
         handler = logging.FileHandler(log_path, mode="w", encoding="utf-8")
         formatter = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
         handler.setFormatter(formatter)
