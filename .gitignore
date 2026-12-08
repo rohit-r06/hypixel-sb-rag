@@ -230,3 +230,6 @@ chroma_db/
 
 # Debug files
 mtext_debug.txt
+
+# IDE config 
+.idea
