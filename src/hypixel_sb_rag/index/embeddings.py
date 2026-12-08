@@ -41,8 +41,12 @@ def load_embedding_model(
     device: str | None = None,
 ) -> SentenceTransformer:
     target_device = device or get_device()
-    print(f"[*] Loading embedding model '{model_name}' on device: {target_device}")
-    return SentenceTransformer(model_name, device=target_device)
+    print(f"[*] Loading local embedding model '{model_name}' on device: {target_device}")
+    return SentenceTransformer(
+        model_name,
+        device=target_device,
+        local_files_only=True,
+    )
 
 
 def get_chroma_collection(

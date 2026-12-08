@@ -226,6 +226,7 @@ chroma_db/
 # Local project data and logs
 /data/
 /logs/
+/models/
 
 # Debug files
 mtext_debug.txt
