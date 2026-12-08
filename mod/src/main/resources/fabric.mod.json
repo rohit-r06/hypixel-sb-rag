@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "id": "skyrag-v1.0-fabric-26.2",
+  "id": "skyrag",
   "version": "${version}",
   "name": "SkyRAG",
   "description": "Local Hypixel SkyBlock Wiki RAG helper.",
