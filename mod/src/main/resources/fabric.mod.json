@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "id": "skyrag-v1.0-fabric-26.2",
+  "version": "${version}",
+  "name": "SkyRAG",
+  "description": "Local Hypixel SkyBlock Wiki RAG helper.",
+  "authors": [
+    "RR"
+  ],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "hypixelsbrag.client.SkyRAGClient"
+    ]
+  },
+  "mixins": [
+    {
+      "config": "skyrag.client.mixins.json",
+      "environment": "client"
+    }
+  ],
+  "depends": {
+    "fabricloader": ">=0.18.0",
+    "minecraft": "~26.2",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}
