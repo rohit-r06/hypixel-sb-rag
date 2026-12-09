@@ -211,19 +211,21 @@ def answer_query(
 
     relevant_hits = [(doc, score) for doc, score in hits if score >= min_score]
     if not relevant_hits:
+        fallback_prompt = (
+            f"Wiki Context: None found in cache.\n\n"
+            f"Player Question: {query}"
+        )
         response = ollama.chat(
             model=llm_model,
             messages=[
                 {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": user_message},
+                {"role": "user", "content": fallback_prompt},
             ],
             stream=False,
             options={
-                "temperature": 0.0,
-                "top_k": 1,
-                "seed": 42,
-                "num_ctx": 4096,
-                "num_predict": 512,
+                "temperature": 0.1,
+                "num_ctx": 2048,
+                "num_predict": 256,
             },
         )
         elapsed_ms = int((time.perf_counter() - start_time) * 1000)
@@ -246,6 +248,8 @@ def answer_query(
         stream=False,
         options={
             "temperature": 0.0,
+            "top_k": 1,
+            "seed": 42,
             "num_ctx": 4096,
             "num_predict": 512,
         },
@@ -269,3 +273,139 @@ def answer_query(
         "sources": sources,
         "latency_ms": elapsed_ms,
     }
+
+def create_app(
+    llm_model: str = DEFAULT_LLM_MODEL,
+    top_k: int = RETRIEVAL_TOP_K,
+    db_path: str = DB_PATH,
+    chroma_path: str = CHROMA_PATH,
+    ):
+        """Build a lightweight FastAPI service that keeps MiniLM warm in VRAM for Java mod requests."""
+        from fastapi import FastAPI
+        from pydantic import BaseModel
+
+        state: dict[str, Any] = {}
+        default_top_k = top_k
+
+        class AskRequest(BaseModel):
+            prompt: str
+            top_k: int = default_top_k
+
+        class AskResponse(BaseModel):
+            query: str
+            answer: str
+            sources: list[dict[str, Any]]
+            latency_ms: int
+
+        @asynccontextmanager
+        async def lifespan(app: FastAPI):
+            state["embed_model"] = load_embedding_model(model_name=EMBED_MODEL_NAME)
+            yield
+            state.clear()
+
+        app = FastAPI(title="Hypixel SkyBlock Local RAG", lifespan=lifespan)
+
+        @app.get("/health")
+        def health() -> dict[str, str]:
+            return {"status": "ok", "llm_model": llm_model}
+
+        @app.post("/ask", response_model=AskResponse)
+        def ask_endpoint(req: AskRequest) -> dict[str, Any]:
+            return answer_query(
+                raw_prompt=req.prompt,
+                embed_model=state["embed_model"],
+                llm_model=llm_model,
+                top_k=req.top_k,
+                db_path=db_path,
+                chroma_path=chroma_path,
+            )
+
+        return app
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Query the Hypixel SkyBlock RAG pipeline via CLI or local HTTP server."
+    )
+    parser.add_argument(
+        "prompt",
+        nargs="*",
+        help="Single prompt to answer (e.g. '/ask how do i get a tier xii flower minion').",
+    )
+    parser.add_argument(
+        "--serve",
+        action="store_true",
+        help="Start a local FastAPI server on 127.0.0.1 for async Java mod requests.",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Host interface for --serve (default: 127.0.0.1).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8000,
+        help="Port for --serve (default: 8000).",
+    )
+    parser.add_argument(
+        "--llm-model",
+        default=DEFAULT_LLM_MODEL,
+        help=f"Ollama model tag (default: {DEFAULT_LLM_MODEL}).",
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=RETRIEVAL_TOP_K,
+        help=f"Number of chunks to retrieve (default: {RETRIEVAL_TOP_K}).",
+    )
+    parser.add_argument(
+        "--db-path",
+        default=DB_PATH,
+        help=f"Path to SQLite database (default: {DB_PATH}).",
+    )
+    parser.add_argument(
+        "--chroma-path",
+        default=CHROMA_PATH,
+        help=f"Path to ChromaDB persistence directory (default: {CHROMA_PATH}).",
+    )
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+
+    if args.serve:
+        import uvicorn
+
+        api_app = create_app(
+            llm_model=args.llm_model,
+            top_k=args.top_k,
+            db_path=args.db_path,
+            chroma_path=args.chroma_path,
+        )
+        uvicorn.run(api_app, host=args.host, port=args.port)
+    else:
+        raw_input_prompt = " ".join(args.prompt).strip()
+        if not raw_input_prompt:
+            print("Usage: python -m hypixel_sb_rag.query.rag '/ask <question>' OR --serve")
+            sys.exit(1)
+
+        model = load_embedding_model(model_name=EMBED_MODEL_NAME)
+        result = answer_query(
+            raw_prompt=raw_input_prompt,
+            embed_model=model,
+            llm_model=args.llm_model,
+            top_k=args.top_k,
+            db_path=args.db_path,
+            chroma_path=args.chroma_path,
+        )
+        print(f"\n[Query]: {result['query']} ({result['latency_ms']} ms)\n")
+        print(result["answer"])
+        if result["sources"]:
+            print("\n[Retrieved Sources]:")
+            for src in result["sources"]:
+                print(
+                    f" - {src['title']} | {src['section']} "
+                    f"(score={src['score']}, table={src['is_table']})"
+                )

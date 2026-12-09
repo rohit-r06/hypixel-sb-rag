@@ -366,7 +366,7 @@ public class RagBridgeService {
                 RagConfig loaded = GSON.fromJson(raw, RagConfig.class);
                 boolean isLegacyBroken = loaded != null
                         && loaded.serverCommand != null
-                        && (loaded.serverCommand.contains("--cd")
+                        && (loaded.serverCommand.contains("-lc")
                         || loaded.serverCommand.stream().anyMatch(s -> s.contains("~/personal_projects")));
 
                 if (loaded != null && loaded.serverCommand != null && !loaded.serverCommand.isEmpty() && !isLegacyBroken) {
@@ -413,11 +413,13 @@ public class RagBridgeService {
                     );
                 } else {
                     cfg.serverCommand = List.of(
-                            "wsl.exe", "--",
-                            "bash", "-lc",
-                            "cd /home/rohitr06/personal_projects/hypixel-sb-rag && "
-                            + "PYTHONPATH=src .venv/bin/python -m hypixel_sb_rag.query.rag "
-                            + "--serve --host 127.0.0.1 --port 8000"
+                            "wsl.exe",
+                            "--cd", "/home/rohitr06/personal_projects/hypixel-sb-rag",
+                            "--",
+                            "env", "PYTHONPATH=src",
+                            ".venv/bin/python",
+                            "-m", "hypixel_sb_rag.query.rag",
+                            "--serve", "--host", "127.0.0.1", "--port", "8000"
                     );
                 }
             } else {
