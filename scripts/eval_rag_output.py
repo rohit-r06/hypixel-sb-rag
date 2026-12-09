@@ -16,6 +16,7 @@ def evaluate(dataset_path: str = "tests/eval_dataset.json", top_k: int = 4) -> N
     cases = json.loads(Path(dataset_path).read_text(encoding="utf-8"))
     embed_model = load_embedding_model()
 
+    positive_cases = 0
     hit_count = 0
     mrr_sum = 0.0
     context_pass = 0
@@ -40,11 +41,16 @@ def evaluate(dataset_path: str = "tests/eval_dataset.json", top_k: int = 4) -> N
             (i for i, t in enumerate(retrieved_titles, start=1) if t in expected_titles),
             None,
         )
-        is_hit = (rank is not None) if should_answer else True
+        if should_answer:
+            positive_cases += 1
+            is_hit = rank is not None
+            if rank is not None:
+                mrr_sum += 1.0 / rank
+        else:
+            is_hit = True
+
         if is_hit:
             hit_count += 1
-        if rank is not None:
-            mrr_sum += 1.0 / rank
 
         # Optional retrieval precision & distractor checks
         bad_titles_found = [t for t in retrieved_titles if t in excluded_titles]
@@ -86,12 +92,13 @@ def evaluate(dataset_path: str = "tests/eval_dataset.json", top_k: int = 4) -> N
             if bad_kws_found:
                 print(f"       Excluded Answer KWs : {bad_kws_found}")
             print(f"       Retrieved           : {[(d.metadata.get('title'), d.metadata.get('section'), round(s, 3)) for d, s in hits]}")
-            print(f"       Answer              : {result['answer'][:220]}...\n")
+            print(f"       Answer              : {result['answer'].strip()}\n")
 
     n = len(cases)
+    mrr = (mrr_sum / positive_cases) if positive_cases else 0.0
     print("=" * 75)
     print(
-        f"SUMMARY ({n} cases) -> Hit@{top_k}: {hit_count}/{n} | MRR: {mrr_sum/n:.3f} "
+        f"SUMMARY ({n} cases) -> Hit@{top_k}: {hit_count}/{n} | MRR (pos): {mrr:.3f} "
         f"| Context Recall: {context_pass}/{n} | Gen Pass: {gen_pass}/{n} | Clean Pass: {exclusion_pass}/{n}"
     )
 

@@ -3,9 +3,12 @@ Author: RR
 Purpose:
 - Generate GPU-accelerated MiniLM embeddings from chunker.py Documents
 - Upsert chunks and metadata into a persistent local ChromaDB vector store
-- Provide a retrieval helper that hydrates KV-offloaded tables via SQLite
+- Maintain a SQLite FTS5 index for exact title and SkyBlock jargon matching
+- Provide hybrid RRF retrieval that hydrates KV-offloaded tables via SQLite
 """
 import argparse
+import re
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -30,6 +33,12 @@ from hypixel_sb_rag.config import (
 from hypixel_sb_rag.ingest.chunker import get_batch_chunks, resolve_table_chunks
 
 COLLECTION_NAME = "hypixel_skyblock_wiki"
+
+_STOPWORDS = {
+    "a", "an", "and", "are", "can", "do", "does", "for", "from", "get",
+    "how", "i", "in", "is", "it", "me", "of", "on", "obtain", "or",
+    "the", "to", "what", "when", "where", "which", "with", "you", "your",
+}
 
 
 def get_device() -> str:
@@ -83,6 +92,72 @@ def _prune_stale_chunks(
     return len(stale_ids)
 
 
+# === SQLITE FTS5 KEYWORD INDEX ===
+def _rebuild_fts_index(docs: list[Document], db_path: str = DB_PATH) -> None:
+    """
+    Rebuild a SQLite FTS5 virtual table over all indexed chunks so exact item names
+    and SkyBlock terms can be matched lexically alongside ChromaDB dense search.
+    """
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DROP TABLE IF EXISTS chunks_fts")
+        conn.execute("""
+            CREATE VIRTUAL TABLE chunks_fts USING fts5(
+                chunk_id UNINDEXED,
+                title,
+                section,
+                content,
+                tokenize='porter unicode61'
+            )
+        """)
+        conn.executemany(
+            "INSERT INTO chunks_fts (chunk_id, title, section, content) VALUES (?, ?, ?, ?)",
+            [
+                (
+                    str(doc.metadata["chunk_id"]),
+                    str(doc.metadata.get("title", "")),
+                    str(doc.metadata.get("section", "")),
+                    doc.page_content,
+                )
+                for doc in docs
+            ],
+        )
+
+
+def _fts_search_ids(query: str, limit: int = 25, db_path: str = DB_PATH) -> list[str]:
+    """
+    Query SQLite FTS5 with BM25 column weights prioritising exact title matches
+    (10.0) over section headers (3.0) and body text (1.0).
+    """
+    tokens = re.findall(r"[a-zA-Z0-9]+", query.lower())
+    keywords = [t for t in tokens if t not in _STOPWORDS and len(t) > 1]
+    if not keywords:
+        return []
+
+    # Deduplicate while preserving order
+    unique_keywords = list(dict.fromkeys(keywords))
+    fts_query = " OR ".join(f'"{kw}"' for kw in unique_keywords)
+
+    with sqlite3.connect(db_path) as conn:
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks_fts'"
+        ).fetchone()
+        if not table_exists:
+            return []
+
+        rows = conn.execute(
+            """
+            SELECT chunk_id
+            FROM chunks_fts
+            WHERE chunks_fts MATCH ?
+            ORDER BY bm25(chunks_fts, 10.0, 3.0, 1.0)
+            LIMIT ?
+            """,
+            (fts_query, limit),
+        ).fetchall()
+
+    return [str(row[0]) for row in rows]
+
+
 def build_vector_index(
     db_path: str = DB_PATH,
     chroma_path: str = CHROMA_PATH,
@@ -98,7 +173,7 @@ def build_vector_index(
     Run the full ingestion-to-vector pipeline:
     1. Chunk cached wiki pages & persist oversized tables to SQLite `table_store`.
     2. Encode all chunks (prose, inline tables, and table semantic keys) with MiniLM.
-    3. Upsert vectors and metadata into ChromaDB and prune superseded chunk IDs.
+    3. Upsert vectors and metadata into ChromaDB, prune stale IDs, and rebuild FTS5.
     """
     start_time = time.perf_counter()
 
@@ -150,10 +225,13 @@ def build_vector_index(
     if limit is None:
         pruned_count = _prune_stale_chunks(collection, valid_chunk_ids=set(ids))
 
+    print(f"[*] Rebuilding SQLite FTS5 keyword index in '{db_path}'...")
+    _rebuild_fts_index(docs, db_path=db_path)
+
     elapsed = time.perf_counter() - start_time
     print("\n" + "=" * 80)
     print(
-        f"VECTOR INDEX COMPLETE in {elapsed:.1f}s | "
+        f"VECTOR + FTS5 INDEX COMPLETE in {elapsed:.1f}s | "
         f"Collection count: {collection.count()} chunks "
         f"(pruned stale: {pruned_count})"
     )
@@ -170,8 +248,8 @@ def retrieve_top_k(
     hydrate_tables: bool = True,
 ) -> list[tuple[Document, float]]:
     """
-    Query ChromaDB for top-k matching chunks, optionally hydrating KV-stored
-    tables from SQLite so the LLM receives complete Markdown tables.
+    Hybrid retrieval combining ChromaDB cosine similarity and SQLite FTS5 BM25
+    via Reciprocal Rank Fusion (RRF), then hydrating KV-stored tables from SQLite.
     """
     embedder = model or load_embedding_model()
     collection = get_chroma_collection(
@@ -179,6 +257,7 @@ def retrieve_top_k(
         collection_name=collection_name,
     )
 
+    candidate_k = max(k * 6, 24)
     query_vec = embedder.encode(
         [query],
         convert_to_numpy=True,
@@ -187,21 +266,76 @@ def retrieve_top_k(
 
     results = collection.query(
         query_embeddings=[query_vec],
-        n_results=k,
+        n_results=candidate_k,
         include=["documents", "metadatas", "distances"],
     )
 
-    raw_docs: list[Document] = []
-    scores: list[float] = []
-
+    dense_ids = results.get("ids", [[]])[0]
     docs_list = results.get("documents", [[]])[0]
     metas_list = results.get("metadatas", [[]])[0]
     dists_list = results.get("distances", [[]])[0]
 
-    for text, meta, dist in zip(docs_list, metas_list, dists_list):
-        raw_docs.append(Document(page_content=text, metadata=dict(meta or {})))
-        # Cosine distance -> cosine similarity
-        scores.append(1.0 - float(dist))
+    doc_map: dict[str, Document] = {}
+    dense_sim: dict[str, float] = {}
+    rrf_scores: dict[str, float] = {}
+    rrf_k = 60.0
+
+    for rank, (cid, text, meta, dist) in enumerate(
+        zip(dense_ids, docs_list, metas_list, dists_list), start=1
+    ):
+        doc_map[cid] = Document(page_content=text, metadata=dict(meta or {}))
+        sim = 1.0 - float(dist)
+        dense_sim[cid] = sim
+        rrf_scores[cid] = 1.0 / (rrf_k + rank)
+
+    fts_ids = _fts_search_ids(query, limit=candidate_k, db_path=db_path)
+    missing_fts = [cid for cid in fts_ids if cid not in doc_map]
+    if missing_fts:
+        fetched = collection.get(ids=missing_fts, include=["documents", "metadatas"])
+        for cid, text, meta in zip(
+            fetched.get("ids", []),
+            fetched.get("documents", []),
+            fetched.get("metadatas", []),
+        ):
+            doc_map[cid] = Document(page_content=text, metadata=dict(meta or {}))
+
+    for rank, cid in enumerate(fts_ids, start=1):
+        if cid in doc_map:
+            rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (rrf_k + rank))
+
+    # Apply domain-aware title & intent adjustments
+    q_lower = query.lower()
+    q_padded = f" {re.sub(r'[^a-z0-9]+', ' ', q_lower).strip()} "
+    asks_for_skin = "skin" in q_lower or "cosmetic" in q_lower
+    asks_how_to_get = any(
+        w in q_lower for w in ("get", "craft", "obtain", "recipe", "unlock", "drop", "buy", "make")
+    )
+
+    for cid, doc in doc_map.items():
+        title_lower = str(doc.metadata.get("title", "")).lower()
+        section_lower = str(doc.metadata.get("section", "")).lower()
+        title_padded = f" {re.sub(r'[^a-z0-9]+', ' ', title_lower).strip()} "
+
+        # Exact whole-title phrase match inside the player's query (e.g. "bluetooth ring", "odger")
+        if len(title_padded.strip()) >= 3 and title_padded in q_padded:
+            rrf_scores[cid] += 0.025
+
+        # Boost Obtaining/Crafting sections when player asks how to acquire an item
+        if asks_how_to_get and any(
+            sec in section_lower for sec in ("obtaining", "crafting", "recipe", "purchasing", "rewards")
+        ):
+            rrf_scores[cid] += 0.008
+
+        # Down-rank cosmetic Skin pages unless the player explicitly asked about skins
+        if not asks_for_skin and title_lower.endswith(" skin"):
+            rrf_scores[cid] -= 0.015
+
+    ranked_cids = sorted(rrf_scores.keys(), key=lambda c: rrf_scores[c], reverse=True)[:k]
+
+    raw_docs = [doc_map[c] for c in ranked_cids]
+    # Preserve dense cosine similarity where available; assign 0.50 floor for pure FTS5 hits
+    # so `min_score` gating in rag.py does not discard strong lexical matches.
+    scores = [dense_sim.get(c, 0.50) for c in ranked_cids]
 
     final_docs = (
         resolve_table_chunks(raw_docs, db_path=db_path)
@@ -213,7 +347,7 @@ def retrieve_top_k(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Build ChromaDB vector index from cached Hypixel SkyBlock Wiki chunks."
+        description="Build ChromaDB + FTS5 hybrid index from cached Hypixel SkyBlock Wiki chunks."
     )
     parser.add_argument(
         "--db-path",

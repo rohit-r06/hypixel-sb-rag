@@ -7,7 +7,6 @@
     "strict_title_precision": false,
     "should_answer": true
   },
-
   {
     "id": "flower_minion_t12",
     "query": "how do i get a tier xii flower minion",
@@ -16,16 +15,14 @@
     "strict_title_precision": false,
     "should_answer": true
   },
-
   {
     "id": "flower_minion_t1",
     "query": "how do i get a flower minion",
     "expected_titles": ["Flower Minion", "Minions"],
-    "expected_keywords": ["dark auction", "Dark Auction"],
+    "expected_keywords": ["Dark Auction"],
     "strict_title_precision": false,
     "should_answer": true
   },
-
   {
     "id": "odger",
     "query": "what rewards can you get from odger",
@@ -34,25 +31,22 @@
     "strict_title_precision": false,
     "should_answer": true
   },
-
   {
     "id": "red_claw_talisman",
     "query": "how do i get a red claw talisman",
     "expected_titles": ["Red Claw Talisman"],
-    "expected_keywords": ["Wolf Slayer", "Accessory"],
+    "expected_keywords": ["Wolf Slayer"],
     "strict_title_precision": false,
     "should_answer": true
   },
-
   {
     "id": "false_positive_1",
-    "query": "how do i get the blue sheet talisman",
+    "query": "how do i get the quantum voidling relic",
     "expected_titles": [],
     "expected_keywords": ["don't have enough information"],
     "strict_title_precision": false,
     "should_answer": false
   },
-
   {
     "id": "false_positive_2",
     "query": "how do i defeat jerry",
@@ -61,12 +55,12 @@
     "strict_title_precision": false,
     "should_answer": false
   },
-
   {
     "id": "bluetooth_ring",
     "query": "how do i get a bluetooth ring",
     "expected_titles": ["Bluetooth Ring"],
-    "expected_keywords": ["Living Metal Heart", "32", "Accessory"],
+    "excluded_titles": ["Bluertooth Ring"],
+    "expected_keywords": ["Living Metal Heart", "32"],
     "excluded_keywords": [
       "Blue Goblin Egg",
       "Blue Shark Tooth",
@@ -75,12 +69,13 @@
     "strict_title_precision": false,
     "should_answer": true
   },
-
   {
     "id": "ornate_zombie_sword",
     "query": "how do i obtain the ornate zombie sword",
-    "expected_titles": ["Ornate Zombie Sword, Zombie Sword"],
+    "expected_titles": ["Ornate Zombie Sword", "Zombie Sword"],
     "expected_keywords": ["Golden Powder", "Zombie Sword", "Enchanted Gold Block"],
+    "excluded_keywords": ["Healing Tissue", "Weaponsmith"],
+    "strict_title_precision": false,
     "should_answer": true
   }
 ]

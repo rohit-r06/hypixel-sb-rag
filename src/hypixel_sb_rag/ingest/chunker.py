@@ -4,6 +4,7 @@ Python Version: 3.10.12
 Purpose:
 - Take parsed wiki page and chunk it
 - Chunk by markdown headers to preserve section hierarchy
+- Coalesce small adjacent prose/list blocks and prepend page/section context
 - Keep small tables inline; store oversized tables in SQLite KV store and embed compact semantic keys
 - Return LangChain Document chunks with ChromaDB-ready metadata
 """
@@ -227,6 +228,7 @@ def _merge_infobox_sections(header_docs: list[Document], max_chars: int) -> list
 
 _LIST_ITEM_RE = re.compile(r"^(?:[-*•]|\d+[.)])\s+(.+)$")
 _TABLE_SEP_RE = re.compile(r"^\|[\s:\-\|]+\|$")
+_CONTEXT_PREFIX_RE = re.compile(r"^Page:\s+.+\|\s*Section:\s+.+$")
 
 
 def _count_table_cols(row: str) -> int:
@@ -327,6 +329,44 @@ def _split_blocks(section_text: str) -> list[tuple[str, str]]:
             blocks.append((current_type or "prose", block_text))
 
     return blocks
+
+
+def _coalesce_text_blocks(
+    blocks: list[tuple[str, str]],
+    header_overhead: int,
+    max_chars: int,
+) -> list[tuple[str, str]]:
+    """
+    Merge consecutive 'prose' and 'list' blocks within a section when their combined
+    length (including section/page headers) fits within `max_chars`. This prevents
+    Infoboxes and short prose+bullet explanations from shattering into micro-chunks.
+    """
+    coalesced: list[tuple[str, str]] = []
+    text_buffer: list[str] = []
+    buffer_len = 0
+
+    def flush_buffer() -> None:
+        nonlocal text_buffer, buffer_len
+        if not text_buffer:
+            return
+        coalesced.append(("prose", "\n\n".join(text_buffer)))
+        text_buffer = []
+        buffer_len = 0
+
+    for b_type, b_text in blocks:
+        if b_type in ("prose", "list"):
+            sep_len = 2 if text_buffer else 0
+            projected_len = header_overhead + buffer_len + sep_len + len(b_text)
+            if text_buffer and projected_len > max_chars:
+                flush_buffer()
+            text_buffer.append(b_text)
+            buffer_len += (2 if len(text_buffer) > 1 else 0) + len(b_text)
+        else:
+            flush_buffer()
+            coalesced.append((b_type, b_text))
+
+    flush_buffer()
+    return coalesced
 
 
 def _extract_trailing_list_caption(prose_text: str) -> tuple[str, str]:
@@ -478,6 +518,13 @@ def _build_table_semantic_key(
     return base_key
 
 
+def _format_context_prefix(title: str, h_meta: dict[str, str]) -> str:
+    section_path = " > ".join(
+        part for part in (h_meta.get("h2", ""), h_meta.get("h3", ""), h_meta.get("h4", "")) if part
+    ) or h_meta.get("h1", "") or "Overview"
+    return f"Page: {title} | Section: {section_path}"
+
+
 def chunk_page(
     page_data: dict,
     chunk_size: int = CHUNK_SIZE,
@@ -536,6 +583,7 @@ def chunk_page(
             "h3": str(h_doc.metadata.get("h3", "")),
             "h4": str(h_doc.metadata.get("h4", "")),
         }
+        context_prefix = _format_context_prefix(title, h_meta)
 
         if not section_text.startswith("#") and title.lower() not in section_text[:100].lower():
             section_text = f"# {title}\n\n{section_text}"
@@ -546,6 +594,8 @@ def chunk_page(
             continue
 
         blocks = _split_blocks(body_without_header)
+        header_overhead = len(context_prefix) + len(section_header) + 4
+        blocks = _coalesce_text_blocks(blocks, header_overhead=header_overhead, max_chars=chunk_size)
 
         # Coalesce a 1-column stat/header card with the data table immediately following it
         coalesced_blocks: list[tuple[str, str]] = []
@@ -619,6 +669,7 @@ def chunk_page(
                 or h_meta["h1"]
                 or f"{title} - Overview"
             )
+            effective_budget = max(250, chunk_size - len(context_prefix) - 1)
 
             if block_type == "list":
                 full_list = (
@@ -626,7 +677,7 @@ def chunk_page(
                     if effective_header
                     else block_text
                 )
-                if len(full_list) <= chunk_size:
+                if len(full_list) <= effective_budget:
                     raw_chunks.append((full_list, h_meta, False, ""))
                     continue
 
@@ -640,7 +691,7 @@ def chunk_page(
                     if effective_header
                     else block_text
                 )
-                if len(full_table) <= chunk_size:
+                if len(full_table) <= effective_budget:
                     raw_chunks.append((full_table, h_meta, False, ""))
                 else:
                     table_counter += 1
@@ -653,13 +704,13 @@ def chunk_page(
                                 "revid": revid,
                                 "title": title,
                                 "section": deepest_sec,
-                                "table_markdown": full_table,
+                                "table_markdown": f"{context_prefix}\n{full_table}",
                             }
                         )
                     semantic_key = _build_table_semantic_key(
                         table_text=block_text,
                         header_prefix=effective_header,
-                        max_chars=chunk_size,
+                        max_chars=effective_budget,
                     )
                     raw_chunks.append((semantic_key, h_meta, True, table_id))
             else:
@@ -668,7 +719,7 @@ def chunk_page(
                     if effective_header
                     else block_text
                 )
-                if len(full_prose) <= chunk_size:
+                if len(full_prose) <= effective_budget:
                     raw_chunks.append((full_prose, h_meta, False, ""))
                     continue
 
@@ -692,6 +743,8 @@ def chunk_page(
             or h_meta["h1"]
             or f"{title} - Overview"
         )
+        context_prefix = _format_context_prefix(title, h_meta)
+        contextual_text = f"{context_prefix}\n{chunk_text}"
         metadata = {
             "chunk_id": f"{page_id}_{revid}_{idx}",
             "page_id": page_id,
@@ -708,7 +761,7 @@ def chunk_page(
             "chunk_index": idx,
             "total_chunks": total_chunks,
         }
-        documents.append(Document(page_content=chunk_text, metadata=metadata))
+        documents.append(Document(page_content=contextual_text, metadata=metadata))
 
     return documents
 
@@ -787,7 +840,9 @@ def run_chunk_smoke_tests(
         non_header_lines = [
             ln.strip()
             for ln in text.splitlines()
-            if ln.strip() and not re.match(r"^#{1,6}\s+", ln.strip())
+            if ln.strip()
+            and not re.match(r"^#{1,6}\s+", ln.strip())
+            and not _CONTEXT_PREFIX_RE.match(ln.strip())
         ]
         if not non_header_lines:
             warnings.append(f"HEADER_ONLY_CHUNK (chunk {idx + 1}/{total_docs}): no body text")
