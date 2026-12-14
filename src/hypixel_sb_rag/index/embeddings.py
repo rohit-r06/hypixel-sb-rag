@@ -238,6 +238,61 @@ def build_vector_index(
     print("=" * 80)
 
 
+def _ensure_top_page_obtaining(
+    ranked_cids: list[str],
+    doc_map: dict[str, Document],
+    dense_sim: dict[str, float],
+    collection: chromadb.Collection,
+    k: int,
+    asks_how_to_get: bool,
+) -> list[str]:
+    """
+    When the player asks how to acquire/craft an item and a single wiki page dominates
+    rank 1, ensure that page's `Obtaining` chunk is present in the top-k results
+    without exceeding k chunks.
+    """
+    if not asks_how_to_get or not ranked_cids:
+        return ranked_cids[:k]
+
+    top_title = str(doc_map[ranked_cids[0]].metadata.get("title", "")).strip()
+    if not top_title:
+        return ranked_cids[:k]
+
+    has_top_obtaining = any(
+        str(doc_map[cid].metadata.get("title", "")).lower() == top_title.lower()
+        and "obtaining" in str(doc_map[cid].metadata.get("section", "")).lower()
+        for cid in ranked_cids[:k]
+    )
+    if has_top_obtaining:
+        return ranked_cids[:k]
+
+    page_rows = collection.get(where={"title": top_title}, include=["documents", "metadatas"])
+    obtaining_cids: list[str] = []
+    for cid, text, meta in zip(
+        page_rows.get("ids", []),
+        page_rows.get("documents", []),
+        page_rows.get("metadatas", []),
+    ):
+        sec = str((meta or {}).get("section", "")).lower()
+        if "obtaining" in sec:
+            doc_map[cid] = Document(page_content=text, metadata=dict(meta or {}))
+            dense_sim.setdefault(cid, 0.55)
+            obtaining_cids.append(cid)
+
+    if not obtaining_cids:
+        return ranked_cids[:k]
+
+    # Insert the top page's Obtaining chunk at rank 2 (right after the top hit) and keep k items
+    updated = [ranked_cids[0]]
+    for cid in obtaining_cids:
+        if cid not in updated:
+            updated.append(cid)
+    for cid in ranked_cids[1:]:
+        if cid not in updated:
+            updated.append(cid)
+    return updated[:k]
+
+
 def retrieve_top_k(
     query: str,
     k: int = RETRIEVAL_TOP_K,
@@ -330,7 +385,15 @@ def retrieve_top_k(
         if not asks_for_skin and title_lower.endswith(" skin"):
             rrf_scores[cid] -= 0.015
 
-    ranked_cids = sorted(rrf_scores.keys(), key=lambda c: rrf_scores[c], reverse=True)[:k]
+    candidate_cids = sorted(rrf_scores.keys(), key=lambda c: rrf_scores[c], reverse=True)
+    ranked_cids = _ensure_top_page_obtaining(
+        ranked_cids=candidate_cids,
+        doc_map=doc_map,
+        dense_sim=dense_sim,
+        collection=collection,
+        k=k,
+        asks_how_to_get=asks_how_to_get,
+    )
 
     raw_docs = [doc_map[c] for c in ranked_cids]
     # Preserve dense cosine similarity where available; assign 0.50 floor for pure FTS5 hits

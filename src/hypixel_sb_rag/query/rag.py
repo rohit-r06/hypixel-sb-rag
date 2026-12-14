@@ -2,7 +2,7 @@
 Author: RR
 Purpose:
 - Retrieve top-k hydrated wiki chunks via hypixel_sb_rag.index.embeddings
-- Linearise Markdown tables and distinguish Crafting-To vs Crafting-From recipes
+- Preserve exact Markdown tables from top retrieved chunks without LLM numeric drift
 - Handle greetings/off-topic prompts naturally while grounding SkyBlock answers in retrieved context
 - Support both one-shot CLI queries and a local FastAPI endpoint for a Minecraft mod
 """
@@ -40,18 +40,33 @@ _GREETING_RE = re.compile(
 )
 
 _TABLE_SEP_RE = re.compile(r"^\|[\s:\-\|]+\|$")
+_ROMAN_TIER_RE = re.compile(r"\btier\s+(xii|xi|x|ix|viii|vii|vi|v|iv|iii|ii|i|\d+)\b", re.IGNORECASE)
+
+_OBTAINING_INTENT_RE = re.compile(
+    r"\b(?:craft|crafting|obtain|get|make|recipe|materials|ingredients|cost|cumul|cumulative|unlock|buy|drop)\b",
+    re.IGNORECASE,
+)
+_STATS_INTENT_RE = re.compile(
+    r"\b(?:stats|speed|cooldown|action\s+time|storage|output|per\s+hour|per\s+day|damage|strength|health|defense)\b",
+    re.IGNORECASE,
+)
+_CRAFTING_QUERY_RE = re.compile(
+    r"\b(?:craft|crafting|recipe|cumulative\s+materials|materials\s+required\s+to\s+craft)\b",
+    re.IGNORECASE,
+)
 
 SYSTEM_PROMPT = """You are a friendly, accurate in-game Hypixel SkyBlock Wiki assistant.
 Answer the player's question using ONLY facts explicitly present in the provided Wiki Context.
 
 Rules:
-1. Verify the exact subject first: check that the specific item, pet, or NPC asked by the player actually appears in the Wiki Context. NEVER invent or combine names from unrelated pages (for example, if the player asks about a "Quantum Voidling Relic" and only the "Quantum" enchantment is in context, you do NOT have info on that item).
-2. Separate "Crafting TO obtain" from "Crafting FROM (upgrades)" and "Stats":
-   - When the player asks how to get, unlock, or craft Item X, ONLY use recipes and unlock requirements from "Obtaining" sections.
-   - Do NOT list "Usage > Crafting" recipes (which consume Item X to make a higher-tier item) or "Stats" table numbers (storage, speed, or minion production figures) as crafting ingredients.
-3. Preserve key specifics: always state exact drop percentages (e.g., 2%, 0.6%), unlock milestones (e.g., Museum Milestone 10, Slayer levels), and exact ingredient counts when present in the context.
-4. Write natural, clear sentences or 3 to 5 concise bullet points so the answer reads well in Minecraft chat.
-5. NEVER output raw Markdown tables (`| col | col |`); present stats, ingredients, and requirements in plain text or bullets.
+1. Verify the exact subject first: check that the specific item, pet, or NPC asked by the player actually appears in the Wiki Context. NEVER invent or combine names from unrelated pages.
+2. Correct false crafting premises:
+   - If the player asks how to craft an item that has NO crafting recipe in the Wiki Context (for example, a boss drop, RNG drop, minion drop, or NPC purchase like the Ender Dragon Pet), state clearly that it cannot be crafted and explain how it is actually obtained instead.
+   - NEVER treat Kat pet upgrade costs, Tips, or Usage upgrades as a crafting recipe for the base item.
+3. Quote table numbers and item quantities VERBATIM:
+   - Copy exact numbers, drop rates, and cumulative vs per-tier costs directly from the Markdown table in the Wiki Context without recalculating or substituting numbers from other sections.
+4. Write clear, natural sentences or 3 to 5 concise bullet points so the answer reads cleanly in Minecraft chat.
+5. NEVER output raw pipe-delimited Markdown tables (`| col | col |`) in your reply; format table cells as clean bullets (`- Column: Value`).
 6. Handling missing info or casual chat:
    - If the player makes casual small talk or asks a general non-SkyBlock question, reply warmly in 1-2 friendly sentences and remind them you can help with Hypixel SkyBlock items, recipes, mobs, and mechanics.
    - If the specific SkyBlock item/question is NOT in the Wiki Context, reply strictly with this exact sentence and nothing else:
@@ -67,71 +82,82 @@ def normalise_query(raw_prompt: str) -> str:
     return cleaned.strip()
 
 
-def _linearise_tables_for_llm(text: str, title: str = "", section: str = "") -> str:
+def _filter_conflicting_sections(
+    hits: list[tuple[Document, float]],
+    query: str,
+) -> list[tuple[Document, float]]:
     """
-    Convert pipe-delimited Markdown tables into explicit `Column: Value` lines
-    and tag whether a table describes Crafting-To, Crafting-From, or Stats.
+    When the player asks about obtaining/crafting/materials (and not stats), drop
+    distractor `Stats` table chunks if an `Obtaining` or `Crafting` chunk is present.
     """
+    asks_obtaining = bool(_OBTAINING_INTENT_RE.search(query))
+    asks_stats = bool(_STATS_INTENT_RE.search(query))
+    if not asks_obtaining or asks_stats:
+        return hits
+
+    has_obtaining_doc = any(
+        any(k in str(doc.metadata.get("section", "")).lower() for k in ("obtaining", "crafting", "purchase", "rewards"))
+        for doc, _ in hits
+    )
+    if not has_obtaining_doc:
+        return hits
+
+    filtered = [
+        (doc, score)
+        for doc, score in hits
+        if "stats" not in str(doc.metadata.get("section", "")).lower()
+    ]
+    return filtered or hits
+
+
+def _narrow_markdown_table_to_tier(text: str, query: str) -> str:
+    """
+    Preserve exact Markdown tables verbatim, but if the query specifies a single tier
+    (e.g. 'Tier XII') and a multi-row tier table has an exact matching tier row,
+    keep the table header plus the matched tier row so the LLM cannot read the wrong tier.
+    """
+    tier_match = _ROMAN_TIER_RE.search(query)
+    if not tier_match:
+        return text
+
+    target_tier = tier_match.group(1).upper()
     lines = text.splitlines()
     out_lines: list[str] = []
     table_buf: list[str] = []
 
-    context_header = "\n".join(lines[:3]).lower()
-    sec_lower = section.lower()
-    is_crafting_section = "crafting" in context_header or "crafting" in sec_lower
-    is_usage_section = "usage" in context_header or "usage" in sec_lower
-    is_obtaining_section = "obtaining" in context_header or "obtaining" in sec_lower
-    is_stats_section = "stats" in context_header or "stats" in sec_lower
-
     def flush_table() -> None:
         if not table_buf:
             return
-        if len(table_buf) < 2:
+        if len(table_buf) < 4:
             out_lines.extend(table_buf)
             table_buf.clear()
             return
 
-        raw_headers = [
-            re.sub(r"\s*<br>\s*", " / ", c.strip()).strip()
-            for c in table_buf[0].strip().strip("|").split("|")
-        ]
-        data_rows = [r for r in table_buf[1:] if not _TABLE_SEP_RE.match(r.strip())]
+        header_rows: list[str] = []
+        data_rows: list[str] = []
+        seen_sep = False
+        for row in table_buf:
+            if _TABLE_SEP_RE.match(row.strip()):
+                seen_sep = True
+                header_rows.append(row)
+            elif not seen_sep:
+                header_rows.append(row)
+            else:
+                data_rows.append(row)
 
-        has_name_col = any(h.lower() == "name" for h in raw_headers)
-        if title:
-            if is_stats_section:
-                out_lines.append(
-                    f"  [Stats / Tier Production Table for {title} -> NOT crafting ingredients]:"
-                )
-            elif is_crafting_section:
-                if is_usage_section or has_name_col:
-                    out_lines.append(
-                        f"  [Crafting FROM {title} -> recipes that consume {title} to make OTHER items]:"
-                    )
-                elif is_obtaining_section:
-                    out_lines.append(
-                        f"  [Crafting TO obtain {title} -> recipe and unlock requirements to create {title}]:"
-                    )
+        matched_rows: list[str] = []
+        tier_token_re = re.compile(rf"(?:^|\b|tier\s+){re.escape(target_tier)}(?:\b|$)", re.IGNORECASE)
+        for r in data_rows:
+            first_cell = r.strip().strip("|").split("|")[0].strip()
+            clean_first = re.sub(r"\s*<br>\s*", " ", first_cell)
+            if tier_token_re.search(clean_first):
+                matched_rows.append(r)
 
-        for row_idx, r in enumerate(data_rows, start=1):
-            raw_cells = [
-                re.sub(r"\s*<br>\s*", ", ", c.strip()).strip()
-                for c in r.strip().strip("|").split("|")
-            ]
-            pairs: list[str] = []
-            for idx, cell_val in enumerate(raw_cells):
-                if not cell_val:
-                    continue
-                col_name = (
-                    raw_headers[idx]
-                    if idx < len(raw_headers) and raw_headers[idx]
-                    else f"Col {idx + 1}"
-                )
-                if col_name.lower() == "name" and is_crafting_section:
-                    col_name = "Resulting Item Crafted"
-                pairs.append(f"{col_name}: {cell_val}")
-            if pairs:
-                out_lines.append(f"  * Row {row_idx} -> " + " | ".join(pairs))
+        if matched_rows:
+            out_lines.extend(header_rows)
+            out_lines.extend(matched_rows)
+        else:
+            out_lines.extend(table_buf)
 
         table_buf.clear()
 
@@ -147,18 +173,71 @@ def _linearise_tables_for_llm(text: str, title: str = "", section: str = "") -> 
     return "\n".join(out_lines)
 
 
-def format_context(hits: list[tuple[Document, float]]) -> str:
-    """Format retrieved chunks with source headers and direction-tagged table rows."""
+def _format_top_table_verbatim(doc: Document, query: str) -> str | None:
+    """
+    If the top-ranked retrieved chunk contains a Markdown table and the query asks
+    for specific tabular data (such as cumulative materials for a tier), deterministically
+    format the exact matched row(s) directly from the table so no numbers can drift.
+    """
+    if not doc.metadata.get("is_table"):
+        return None
+
+    narrowed = _narrow_markdown_table_to_tier(doc.page_content, query)
+    table_lines = [
+        ln.strip()
+        for ln in narrowed.splitlines()
+        if ln.strip().startswith("|") and ln.strip().endswith("|")
+    ]
+    if len(table_lines) < 3:
+        return None
+
+    # Find the column header row (the row immediately preceding the `| --- |` separator)
+    sep_idx = next((i for i, ln in enumerate(table_lines) if _TABLE_SEP_RE.match(ln)), None)
+    if sep_idx is None or sep_idx == 0 or sep_idx + 1 >= len(table_lines):
+        return None
+
+    headers = [
+        re.sub(r"\s*<br>\s*", " / ", c.strip()).strip()
+        for c in table_lines[sep_idx - 1].strip("|").split("|")
+    ]
+    data_rows = [
+        ln for ln in table_lines[sep_idx + 1 :] if not _TABLE_SEP_RE.match(ln)
+    ]
+    if not data_rows or len(data_rows) > 3:
+        # Only short-circuit when the table narrows cleanly to 1–3 exact rows
+        return None
+
+    title = doc.metadata.get("title", "Item")
+    section = doc.metadata.get("section", "")
+    formatted_blocks: list[str] = [f"From {title} ({section}):"]
+
+    for row in data_rows:
+        cells = [
+            re.sub(r"\s*<br>\s*", ", ", c.strip()).strip()
+            for c in row.strip("|").split("|")
+        ]
+        row_parts: list[str] = []
+        for idx, val in enumerate(cells):
+            if not val:
+                continue
+            col = headers[idx] if idx < len(headers) and headers[idx] else f"Column {idx + 1}"
+            row_parts.append(f"- {col}: {val}")
+        if row_parts:
+            formatted_blocks.append("\n".join(row_parts))
+
+    return "\n\n".join(formatted_blocks) if len(formatted_blocks) > 1 else None
+
+
+def format_context(hits: list[tuple[Document, float]], query: str) -> str:
+    """Format retrieved chunks preserving exact Markdown tables (narrowed to tier if specified)."""
     blocks: list[str] = []
     for idx, (doc, score) in enumerate(hits, start=1):
         title = doc.metadata.get("title", "Unknown")
         section = doc.metadata.get("section", "")
-        cleaned_content = _linearise_tables_for_llm(
-            doc.page_content, title=title, section=section
-        )
+        preserved_content = _narrow_markdown_table_to_tier(doc.page_content, query)
         blocks.append(
             f"[Source {idx} | Title: {title} | Section: {section} | Relevance: {score:.3f}]\n"
-            f"{cleaned_content}"
+            f"{preserved_content}"
         )
     return "\n\n---\n\n".join(blocks)
 
@@ -174,9 +253,9 @@ def answer_query(
 ) -> dict[str, Any]:
     """
     Execute a stateless single-turn RAG pass:
-    1. Normalise the incoming prompt (e.g. '/ask ...') and handle casual greetings directly.
+    1. Normalise the incoming prompt and handle casual greetings directly.
     2. Retrieve top-k chunks via hybrid ChromaDB + FTS5 search (hydrating KV tables).
-    3. Linearise table rows and generate a natural, grounded response via Qwen 2.5:3b.
+    3. Filter distractor sections, preserve exact Markdown tables, and generate a grounded reply.
     """
     start_time = time.perf_counter()
     query = normalise_query(raw_prompt)
@@ -236,8 +315,54 @@ def answer_query(
             "latency_ms": elapsed_ms,
         }
 
-    context_str = format_context(relevant_hits)
-    user_message = f"Wiki Context:\n{context_str}\n\nPlayer Question: {query}"
+    filtered_hits = _filter_conflicting_sections(relevant_hits, query)
+
+    top_doc, _ = filtered_hits[0]
+    top_title = str(top_doc.metadata.get("title", "")).strip()
+
+    grounding_note = ""
+    if top_title and _CRAFTING_QUERY_RE.search(query):
+        top_page_hits = [
+            doc for doc, _ in filtered_hits
+            if str(doc.metadata.get("title", "")).lower() == top_title.lower()
+        ]
+        has_crafting_section = any(
+            "crafting" in str(doc.metadata.get("section", "")).lower()
+            and "usage" not in str(doc.metadata.get("section", "")).lower()
+            for doc in top_page_hits
+        )
+        if not has_crafting_section:
+            grounding_note = (
+                f"Grounding Note: According to the wiki, '{top_title}' has NO crafting recipe "
+                f"(it is not craftable). Do not invent cumulative crafting materials or confuse "
+                f"Kat caretaking upgrades with crafting; explain how '{top_title}' is actually obtained.\n\n"
+            )
+
+    sources = [
+        {
+            "title": doc.metadata.get("title", "Unknown"),
+            "section": doc.metadata.get("section", ""),
+            "url": doc.metadata.get("url", ""),
+            "score": round(score, 4),
+            "is_table": bool(doc.metadata.get("is_table", False)),
+        }
+        for doc, score in filtered_hits
+    ]
+
+    # Fast deterministic path when top chunk is a table that narrows cleanly to 1-3 rows
+    top_doc, _ = filtered_hits[0]
+    exact_table_answer = _format_top_table_verbatim(top_doc, query)
+    if exact_table_answer:
+        elapsed_ms = int((time.perf_counter() - start_time) * 1000)
+        return {
+            "query": query,
+            "answer": exact_table_answer,
+            "sources": sources,
+            "latency_ms": elapsed_ms,
+        }
+
+    context_str = format_context(filtered_hits, query)
+    user_message = f"{grounding_note}Wiki Context:\n{context_str}\n\nPlayer Question: {query}"
 
     response = ollama.chat(
         model=llm_model,
@@ -255,17 +380,6 @@ def answer_query(
         },
     )
 
-    sources = [
-        {
-            "title": doc.metadata.get("title", "Unknown"),
-            "section": doc.metadata.get("section", ""),
-            "url": doc.metadata.get("url", ""),
-            "score": round(score, 4),
-            "is_table": bool(doc.metadata.get("is_table", False)),
-        }
-        for doc, score in relevant_hits
-    ]
-
     elapsed_ms = int((time.perf_counter() - start_time) * 1000)
     return {
         "query": query,
@@ -274,53 +388,54 @@ def answer_query(
         "latency_ms": elapsed_ms,
     }
 
+
 def create_app(
     llm_model: str = DEFAULT_LLM_MODEL,
     top_k: int = RETRIEVAL_TOP_K,
     db_path: str = DB_PATH,
     chroma_path: str = CHROMA_PATH,
-    ):
-        """Build a lightweight FastAPI service that keeps MiniLM warm in VRAM for Java mod requests."""
-        from fastapi import FastAPI
-        from pydantic import BaseModel
+):
+    """Build a lightweight FastAPI service that keeps MiniLM warm in VRAM for Java mod requests."""
+    from fastapi import FastAPI
+    from pydantic import BaseModel
 
-        state: dict[str, Any] = {}
-        default_top_k = top_k
+    state: dict[str, Any] = {}
+    default_top_k = top_k
 
-        class AskRequest(BaseModel):
-            prompt: str
-            top_k: int = default_top_k
+    class AskRequest(BaseModel):
+        prompt: str
+        top_k: int = default_top_k
 
-        class AskResponse(BaseModel):
-            query: str
-            answer: str
-            sources: list[dict[str, Any]]
-            latency_ms: int
+    class AskResponse(BaseModel):
+        query: str
+        answer: str
+        sources: list[dict[str, Any]]
+        latency_ms: int
 
-        @asynccontextmanager
-        async def lifespan(app: FastAPI):
-            state["embed_model"] = load_embedding_model(model_name=EMBED_MODEL_NAME)
-            yield
-            state.clear()
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        state["embed_model"] = load_embedding_model(model_name=EMBED_MODEL_NAME)
+        yield
+        state.clear()
 
-        app = FastAPI(title="Hypixel SkyBlock Local RAG", lifespan=lifespan)
+    app = FastAPI(title="Hypixel SkyBlock Local RAG", lifespan=lifespan)
 
-        @app.get("/health")
-        def health() -> dict[str, str]:
-            return {"status": "ok", "llm_model": llm_model}
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok", "llm_model": llm_model}
 
-        @app.post("/ask", response_model=AskResponse)
-        def ask_endpoint(req: AskRequest) -> dict[str, Any]:
-            return answer_query(
-                raw_prompt=req.prompt,
-                embed_model=state["embed_model"],
-                llm_model=llm_model,
-                top_k=req.top_k,
-                db_path=db_path,
-                chroma_path=chroma_path,
-            )
+    @app.post("/ask", response_model=AskResponse)
+    def ask_endpoint(req: AskRequest) -> dict[str, Any]:
+        return answer_query(
+            raw_prompt=req.prompt,
+            embed_model=state["embed_model"],
+            llm_model=llm_model,
+            top_k=req.top_k,
+            db_path=db_path,
+            chroma_path=chroma_path,
+        )
 
-        return app
+    return app
 
 
 def parse_args() -> argparse.Namespace:
