@@ -2,9 +2,9 @@
 Author: RR
 Python Version: 3.10.12
 Purpose:
-- Ingest SkyBlock data through the MediaWiki API
-- Cache raw HTML in SQLite before parsing
-- Format and clean data so that it is ready to be chunked
+- Ingest SkyBlock data through the MediaWiki API with redirect resolution
+- Synchronise local SQLite cache against live MediaWiki revision IDs and prune stale/deleted pages
+- Extract a 1-hop internal wiki link graph (`page_links`) alongside cleaned Markdown content
 """
 
 import logging
@@ -15,13 +15,13 @@ import sys
 import time
 import unicodedata
 from pathlib import Path
+from urllib.parse import quote, unquote, urlencode
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from curl_cffi import requests
 from bs4 import BeautifulSoup
-from urllib.parse import quote, urlencode
+from curl_cffi import requests
 
 from hypixel_sb_rag.config import DB_PATH, ERROR_LOG_PATH
 
@@ -31,11 +31,33 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
 
+_EXCLUDED_LINK_NAMESPACES = (
+    "file:",
+    "category:",
+    "special:",
+    "template:",
+    "template_talk:",
+    "user:",
+    "user_talk:",
+    "talk:",
+    "mediawiki:",
+    "module:",
+    "help:",
+    "forum:",
+    "hypixel_skyblock_wiki:",
+)
+
 
 # === DATABASE LEVEL ===
+def _connect_db(db_path=DB_PATH):
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
 def init_db(db_path=DB_PATH):
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(db_path) as conn:
+    with _connect_db(db_path) as conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS pages (
                 page_id INTEGER PRIMARY KEY,
@@ -48,6 +70,23 @@ def init_db(db_path=DB_PATH):
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_pages_title ON pages (title)
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS page_links (
+                from_page_id INTEGER NOT NULL,
+                from_title TEXT NOT NULL,
+                to_title TEXT NOT NULL,
+                section TEXT NOT NULL DEFAULT '',
+                anchor_text TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (from_page_id, to_title, section),
+                FOREIGN KEY (from_page_id) REFERENCES pages(page_id) ON DELETE CASCADE
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_page_links_from_title ON page_links (from_title)
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_page_links_to_title ON page_links (to_title)
+        """)
 
 
 def get_cached_page(title, db_path=DB_PATH, conn=None):
@@ -55,7 +94,7 @@ def get_cached_page(title, db_path=DB_PATH, conn=None):
     owns_conn = conn is None
     if owns_conn:
         init_db(db_path)
-        conn = sqlite3.connect(db_path)
+        conn = _connect_db(db_path)
         conn.row_factory = sqlite3.Row
 
     try:
@@ -75,7 +114,7 @@ def get_cached_page(title, db_path=DB_PATH, conn=None):
 
 def get_all_db_titles(db_path=DB_PATH, limit=None, seed=None):
     init_db(db_path)
-    with sqlite3.connect(db_path) as conn:
+    with _connect_db(db_path) as conn:
         rows = conn.execute("SELECT title FROM pages ORDER BY page_id").fetchall()
     titles = [r[0] for r in rows if not should_ignore_title(r[0])]
 
@@ -90,9 +129,24 @@ def get_all_db_titles(db_path=DB_PATH, limit=None, seed=None):
     return titles
 
 
-def save_raw_page(page_id, title, revid, raw_html, db_path=DB_PATH):
-    init_db(db_path)
-    with sqlite3.connect(db_path) as conn:
+_INTERNAL_WIKI_PREFIX_RE = re.compile(
+    r"^(?:https?://hypixelskyblock\.minecraft\.wiki)?/(?:w|wiki)/",
+    re.IGNORECASE,
+)
+
+
+def save_raw_page(page_id, title, revid, raw_html, db_path=DB_PATH, conn=None):
+    owns_conn = conn is None
+    if owns_conn:
+        init_db(db_path)
+        conn = _connect_db(db_path)
+
+    try:
+        # Remove any stale row that previously held this canonical title under a different page_id
+        conn.execute(
+            "DELETE FROM pages WHERE title = ? AND page_id != ?",
+            (title, page_id),
+        )
         conn.execute(
             """
             INSERT INTO pages (page_id, title, revid, raw_html, cached_at)
@@ -105,6 +159,144 @@ def save_raw_page(page_id, title, revid, raw_html, db_path=DB_PATH):
             """,
             (page_id, title, revid, raw_html),
         )
+        if owns_conn:
+            conn.commit()
+    finally:
+        if owns_conn:
+            conn.close()
+
+
+def save_page_links(from_page_id, from_title, links, db_path=DB_PATH, conn=None):
+    """Replace all 1-hop outbound links for `from_page_id` with freshly parsed edges."""
+    owns_conn = conn is None
+    if owns_conn:
+        init_db(db_path)
+        conn = _connect_db(db_path)
+
+    try:
+        conn.execute("DELETE FROM page_links WHERE from_page_id = ?", (from_page_id,))
+        if links:
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO page_links (
+                    from_page_id, from_title, to_title, section, anchor_text
+                )
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        from_page_id,
+                        from_title,
+                        edge["to_title"],
+                        edge.get("section", ""),
+                        edge.get("anchor_text", ""),
+                    )
+                    for edge in links
+                ],
+            )
+        if owns_conn:
+            conn.commit()
+    finally:
+        if owns_conn:
+            conn.close()
+
+
+def get_outgoing_links(title, db_path=DB_PATH, conn=None):
+    """Return deduplicated 1-hop outbound links from `title` for graph-guided retrieval."""
+    normalised_title = title.replace("_", " ")
+    owns_conn = conn is None
+    if owns_conn:
+        init_db(db_path)
+        conn = _connect_db(db_path)
+        conn.row_factory = sqlite3.Row
+
+    try:
+        rows = conn.execute(
+            """
+            SELECT to_title, section, anchor_text
+            FROM page_links
+            WHERE from_title = ? COLLATE NOCASE
+            """,
+            (normalised_title,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        if owns_conn:
+            conn.close()
+
+
+def get_incoming_links(title, db_path=DB_PATH, conn=None):
+    """Return pages that link to `title` (useful for reverse 1-hop context lookup)."""
+    normalised_title = title.replace("_", " ")
+    owns_conn = conn is None
+    if owns_conn:
+        init_db(db_path)
+        conn = _connect_db(db_path)
+        conn.row_factory = sqlite3.Row
+
+    try:
+        rows = conn.execute(
+            """
+            SELECT from_title, section, anchor_text
+            FROM page_links
+            WHERE to_title = ? COLLATE NOCASE
+            """,
+            (normalised_title,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        if owns_conn:
+            conn.close()
+
+
+def delete_stale_pages(stale_page_ids, db_path=DB_PATH, conn=None):
+    """Remove obsolete pages and their cascaded `page_links` rows from SQLite."""
+    ids = list({int(pid) for pid in stale_page_ids})
+    if not ids:
+        return 0
+
+    owns_conn = conn is None
+    if owns_conn:
+        init_db(db_path)
+        conn = _connect_db(db_path)
+
+    try:
+        placeholders = ",".join("?" for _ in ids)
+        conn.execute(f"DELETE FROM page_links WHERE from_page_id IN ({placeholders})", ids)
+        cursor = conn.execute(f"DELETE FROM pages WHERE page_id IN ({placeholders})", ids)
+        if owns_conn:
+            conn.commit()
+        return cursor.rowcount
+    finally:
+        if owns_conn:
+            conn.close()
+
+
+def _delete_stale_redirect_title(requested_title, resolved_page_id, db_path=DB_PATH, conn=None):
+    """If `requested_title` redirected to a new canonical page, purge any old row under `requested_title`."""
+    normalised = requested_title.replace("_", " ").strip()
+    owns_conn = conn is None
+    if owns_conn:
+        init_db(db_path)
+        conn = _connect_db(db_path)
+
+    try:
+        stale_rows = conn.execute(
+            """
+            SELECT page_id FROM pages
+            WHERE (title = ? OR title = ?) AND page_id != ?
+            """,
+            (requested_title, normalised, resolved_page_id),
+        ).fetchall()
+        stale_ids = [r[0] for r in stale_rows]
+        if stale_ids:
+            delete_stale_pages(stale_ids, db_path=db_path, conn=conn)
+            print(f"[~] Pruned {len(stale_ids)} obsolete redirect page(s) for '{normalised}'")
+        if owns_conn:
+            conn.commit()
+    finally:
+        if owns_conn:
+            conn.close()
 
 
 def fetch_raw_page(
@@ -125,23 +317,22 @@ def fetch_raw_page(
         session = requests.Session(impersonate="chrome120")
         session.headers.update(HEADERS)
 
-    # API Request Parameters
+    # Resolve redirects on the MediaWiki server so renamed pages map to their canonical title/pageid
     params = {
         "action": "parse",
         "page": title,
         "prop": "text|revid|pageid",
-        "format": "json"
+        "redirects": 1,
+        "format": "json",
     }
 
     response = _api_get_with_backoff(session, params)
 
-    # Debug
     if response.status_code != 200:
         print(f"[!] Parse HTTP Error {response.status_code} at URL: {response.url}")
         print(f"[!] Response content:\n{response.text[:500]}")
         return (None, False) if return_cache_flag else None
 
-    # JSONify the data
     try:
         data = response.json()
     except requests.exceptions.JSONDecodeError:
@@ -150,7 +341,14 @@ def fetch_raw_page(
         return (None, False) if return_cache_flag else None
 
     if "error" in data:
-        print(f"[!] API Error: {data['error'].get('info')}")
+        error_code = data["error"].get("code", "")
+        print(f"[!] API Error ({error_code}) for '{title}': {data['error'].get('info')}")
+        # If the page no longer exists on the wiki, purge any stale cached copy
+        if error_code in ("missingtitle", "nosuchpageid"):
+            cached_stale = get_cached_page(title, db_path=db_path, conn=conn)
+            if cached_stale:
+                delete_stale_pages([cached_stale["page_id"]], db_path=db_path, conn=conn)
+                print(f"[~] Removed deleted wiki page '{cached_stale['title']}' from cache")
         return (None, False) if return_cache_flag else None
 
     parse_info = data["parse"]
@@ -159,7 +357,11 @@ def fetch_raw_page(
     revid = parse_info["revid"]
     raw_html = parse_info["text"]["*"]
 
-    save_raw_page(page_id, page_title, revid, raw_html, db_path=db_path)
+    # Clean up any stale entry if `title` redirected to a renamed page
+    if title.replace("_", " ").strip().lower() != page_title.lower():
+        _delete_stale_redirect_title(title, page_id, db_path=db_path, conn=conn)
+
+    save_raw_page(page_id, page_title, revid, raw_html, db_path=db_path, conn=conn)
     print(f"[*] Cached '{page_title}' (revid: {revid}) to {db_path}")
 
     page_dict = {
@@ -171,7 +373,67 @@ def fetch_raw_page(
     return (page_dict, False) if return_cache_flag else page_dict
 
 
-# === TEXT & STRUCTURE HELPERS ===
+# === LINK GRAPH & TEXT HELPERS ===
+def _extract_wiki_links(soup, page_title):
+    """
+    Extract clean, deduplicated 1-hop internal wiki links from the cleaned DOM
+    (after navboxes, footers, and unwanted sections have been removed).
+    """
+    edges = []
+    seen = set()
+    page_title_lower = page_title.strip().lower()
+
+    for anchor in soup.find_all("a", href=True):
+        classes = set(anchor.get("class") or [])
+        if classes & {"new", "external", "mw-selflink"}:
+            continue
+
+        href = anchor.get("href", "").strip()
+        match = _INTERNAL_WIKI_PREFIX_RE.match(href)
+        if not match:
+            continue
+
+        slug = href[match.end():].split("#", 1)[0].split("?", 1)[0].strip()
+        if not slug:
+            continue
+
+        decoded_title = unquote(slug).replace("_", " ").strip()
+        decoded_lower = decoded_title.lower()
+
+        if not decoded_title or decoded_lower == page_title_lower:
+            continue
+        if any(decoded_lower.startswith(ns) for ns in _EXCLUDED_LINK_NAMESPACES):
+            continue
+        if should_ignore_title(decoded_title):
+            continue
+
+        if anchor.find_parent(class_=["portable-infobox", "infobox", "info-wrapper", "item-box"]):
+            section_ctx = "Infobox Summary"
+        else:
+            prev_h = anchor.find_previous(["h2", "h3", "h4", "h5"])
+            if prev_h:
+                h_text = " ".join(prev_h.get_text().split())
+                section_ctx = f"{page_title} - {h_text}" if h_text else page_title
+            else:
+                section_ctx = page_title
+
+        key = (decoded_lower, section_ctx.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+
+        anchor_text = " ".join(anchor.get_text().split())
+        edges.append(
+            {
+                "to_title": decoded_title,
+                "section": section_ctx,
+                "anchor_text": anchor_text[:120],
+            }
+        )
+
+    return edges
+
+
 def _split_long_prose(text, max_len=550):
     """
     Split dense prose blocks exceeding `max_len` characters at sentence boundaries
@@ -180,7 +442,6 @@ def _split_long_prose(text, max_len=550):
     if len(text) <= max_len:
         return [text]
 
-    # Protect common abbreviations from false sentence splits
     protected = re.sub(
         r"\b(e\.g|i\.e|eg|ie|etc|vs|Mr|Mrs|Ms|Dr|St|Lvl)\.",
         lambda m: f"{m.group(1)}<DOT>",
@@ -247,7 +508,6 @@ def _strip_empty_markdown_headings(lines):
                 if next_header:
                     if len(next_header.group(1)) <= level:
                         break
-                    # A non-empty child heading beneath this heading counts as valid structure
                     has_body = True
                     break
                 has_body = True
@@ -258,7 +518,6 @@ def _strip_empty_markdown_headings(lines):
             else:
                 changed = True
 
-        # Collapse consecutive blank lines left behind by removed headings
         compacted = []
         for item in new_lines:
             if item == "" and (not compacted or compacted[-1] == ""):
@@ -286,15 +545,12 @@ def parse_raw_html(raw_page, min_content_chars=150):
     page_url = f"https://hypixelskyblock.minecraft.wiki/wiki/{encoded_title}"
 
     try:
-        # Soup is a data parser/cleaner
         soup = BeautifulSoup(raw_html, "html.parser")
 
-        # Page-level exclusion checks before stripping banners
         initial_text_lower = " ".join(soup.get_text(" ").split()).lower()
         if "candidate for deletion" in initial_text_lower or "ui is missing" in initial_text_lower:
             return None
 
-        # Detect page-level Work-in-Progress / Stub article banners (e.g. Quests & Chapters)
         banner_selectors = [
             ".messagebox", ".darkmsgbox", ".msgbox", ".ambox",
             ".notice", ".warning", ".stub", "#stub", "[class*='stub']", "[class*='wip']"
@@ -310,7 +566,6 @@ def parse_raw_html(raw_page, min_content_chars=150):
             if any(phrase in banner_text_lower for phrase in wip_page_phrases):
                 return None
 
-        # Get rid of UI noise (including SkyBlock Clock `.sbte-clock`)
         unwanted_selectors = [
             ".mw-editsection", ".toc", "style", "script",
             ".reference", ".reflist", ".catlinks", ".vertical-navbox",
@@ -330,7 +585,6 @@ def parse_raw_html(raw_page, min_content_chars=150):
         for element in soup.select(", ".join(unwanted_selectors)):
             element.decompose()
 
-        # Remove outdated/admin banners and format informational message boxes cleanly
         maintenance_keywords = [
             "outdated", "reworked", "under construction", "needs to be updated",
             "stub", "admin-only content", "work in progress", "candidate for deletion"
@@ -356,7 +610,6 @@ def parse_raw_html(raw_page, min_content_chars=150):
             for br in text_container.find_all("br"):
                 br.replace_with("\n")
 
-            # Promote a leading bold title only when followed by a newline/block boundary
             first_bold = text_container.find(["b", "strong"])
             if first_bold:
                 next_sib = first_bold.next_sibling
@@ -369,8 +622,6 @@ def parse_raw_html(raw_page, min_content_chars=150):
                     if b_text:
                         first_bold.replace_with(soup.new_string(f"**{b_text}**\n"))
 
-            # Insert explicit newlines only around real block boundaries, then extract without separator="\n"
-            # so adjacent unwrapped inline spans/italics stay on the same line
             for block_tag in text_container.find_all(["p", "div", "li", "tr"]):
                 block_tag.insert_before("\n")
                 block_tag.insert_after("\n")
@@ -387,7 +638,6 @@ def parse_raw_html(raw_page, min_content_chars=150):
             else:
                 box.decompose()
 
-        # Strip dynamic API elements completely (images, real-time market data, clock widgets, etc.)
         dynamic_price_selectors = [
             "span[data-auction-house]",
             "span[data-bazaar]",
@@ -401,27 +651,21 @@ def parse_raw_html(raw_page, min_content_chars=150):
         for dynamic_el in soup.select(", ".join(dynamic_price_selectors)):
             dynamic_el.decompose()
 
-        # Parse MediaWiki Math containers first to utilize LaTeX annotations when available
         for math_el in soup.select(".mwe-math-element, math, .mwe-math-fallback-image-inline"):
             tex_annotation = math_el.select_one("annotation[encoding*='tex']")
             raw_tex = tex_annotation.get_text() if tex_annotation else math_el.get("alt", "")
 
             if raw_tex:
                 tex = raw_tex
-
-                # 1. Standardize text blocks \text{...} -> ...
                 tex = re.sub(r"\\text\{([^}]+)\}", r"\1", tex)
                 tex = re.sub(r"\\mathbf\{([^}]+)\}", r"\1", tex)
 
-                # 2. Convert fractions \frac{num}{den} -> ({num} / {den})
                 while r"\frac" in tex:
                     tex = re.sub(r"\\frac\{([^}]+)\}\{([^}]+)\}", r"({\1} / {\2})", tex)
 
-                # 3. Format summations \sum_{sub} -> ∑_{sub}
                 tex = re.sub(r"\\sum_\{([^}]+)\}", r"∑_{\1}", tex)
                 tex = re.sub(r"\\sum_([a-zA-Z0-9]+)", r"∑_{\1}", tex)
 
-                # 4. Format piecewise functions \begin{cases} ... \end{cases}
                 if r"\begin{cases}" in tex:
                     tex = tex.replace(r"\begin{cases}", "").replace(r"\end{cases}", "")
                     cases = tex.split(r"\\")
@@ -439,19 +683,16 @@ def parse_raw_html(raw_page, min_content_chars=150):
                             formatted_cases.append(case.strip())
                     tex = "\n  " + "\n  ".join(formatted_cases)
 
-                # 5. Clean up operators and symbols
                 tex = tex.replace(r"\times", " × ").replace(r"\min", "min").replace(r"\max", "max")
                 tex = tex.replace(r"\quad", " ").replace(r"\,", " ").replace(r"\;", " ")
                 clean_math = " ".join(tex.split())
 
                 math_el.replace_with(soup.new_string(f" {clean_math} "))
 
-        # Fallback MathML processing for unannotated MathML tags (inner elements first)
         for mtext in soup.find_all("mtext"):
             plain_text = mtext.get_text(strip=True)
             mtext.replace_with(soup.new_string(f" {plain_text} "))
 
-        # Superscript parsing
         for mover in reversed(soup.find_all(["mover", "msup"])):
             children = [c for c in mover.children if getattr(c, "name", None) is not None or str(c).strip()]
             if len(children) >= 2:
@@ -459,7 +700,6 @@ def parse_raw_html(raw_page, min_content_chars=150):
                 exp = " ".join(children[1].get_text().split())
                 mover.replace_with(soup.new_string(f"{base}^{{{exp}}}"))
 
-        # Subscript/Underscript parsing
         for munder in reversed(soup.find_all(["munder", "msub"])):
             mo_el = munder.find("mo", recursive=False)
 
@@ -481,7 +721,6 @@ def parse_raw_html(raw_page, min_content_chars=150):
                     sub = " ".join(children[1].get_text().split())
                     munder.replace_with(soup.new_string(f" {base}_{{{sub}}} "))
 
-        # Fraction parsing (run after inner subscripts/superscripts are formatted)
         for frac in reversed(soup.find_all("mfrac")):
             children = [child for child in frac.children if getattr(child, "name", None) is not None or str(child).strip()]
             if len(children) >= 2:
@@ -489,13 +728,11 @@ def parse_raw_html(raw_page, min_content_chars=150):
                 den = " ".join(children[1].get_text().split())
                 frac.replace_with(soup.new_string(f"({{{num}}} / {{{den}}})"))
 
-        # Process MathML tables/cases (piecewise functions) into structured lines
         for mtr in soup.find_all("mtr"):
             mtd_texts = [" ".join(mtd.get_text().split()) for mtd in mtr.find_all("mtd") if mtd.get_text().strip()]
             if mtd_texts:
                 mtr.replace_with(soup.new_string("\n  • " + " : ".join(mtd_texts)))
 
-        # Strip out uninformative sections
         unwanted_sections = {
             "history", "trivia", "navigation", "references",
             "gallery", "external links", "dialogue", "profit tables",
@@ -533,7 +770,10 @@ def parse_raw_html(raw_page, min_content_chars=150):
 
                 target_node.decompose()
 
-        # Process Infoboxes into explicit key-value strings (converting <ul>/<li> and <br>-separated tags into bullet lists)
+        # Extract 1-hop internal wiki links after noise/unwanted sections are removed
+        # and before Infoboxes / <a> tags are flattened into plain text
+        extracted_links = _extract_wiki_links(soup, page_title)
+
         infoboxes = soup.select(".portable-infobox, table.infobox, .infobox, .info-wrapper, .item-box, [class*='infobox']")
         for box in infoboxes:
             kv_pairs = []
@@ -542,7 +782,6 @@ def parse_raw_html(raw_page, min_content_chars=150):
                 if getattr(node, "name", None) is None:
                     continue
 
-                # Sub-headers within infoboxes
                 if "infobox-header" in node.get("class", []):
                     header_text = node.get_text(" ", strip=True)
                     if header_text and not any(ph in header_text.lower() for ph in ["auction house", "bazaar"]):
@@ -550,7 +789,6 @@ def parse_raw_html(raw_page, min_content_chars=150):
                             kv_pairs.pop()
                         kv_pairs.append(f"\n#### {header_text}")
 
-                # Extract row labels and values cleanly (with bottom-up bullet lists for <ul>/<li> and <br>-separated items)
                 elif "infobox-row-container" in node.get("class", []):
                     label_el = node.select_one(".infobox-row-label")
                     val_el = node.select_one(".infobox-row-value")
@@ -558,7 +796,6 @@ def parse_raw_html(raw_page, min_content_chars=150):
                     if val_el:
                         has_list_markup = bool(val_el.find(["ul", "ol", "li", "br"]))
 
-                        # Bottom-up processing for nested <ul> / <ol> / <li> elements inside infobox values
                         for li in reversed(val_el.find_all("li")):
                             depth = max(0, len(li.find_parents(["ul", "ol"])) - 1)
                             indent = "  " * depth
@@ -570,7 +807,6 @@ def parse_raw_html(raw_page, min_content_chars=150):
                             else:
                                 li.decompose()
 
-                        # Split <br>-separated tags (e.g. <code> elements in Trophy Fish) onto separate lines
                         for br in val_el.find_all("br"):
                             br.replace_with("\n")
 
@@ -579,7 +815,6 @@ def parse_raw_html(raw_page, min_content_chars=150):
                             for line in val_el.get_text().splitlines()
                             if line.strip()
                         ]
-                        # Strip trailing bullet characters if a lone bullet was left empty
                         raw_val_lines = [line for line in raw_val_lines if line != "•"]
 
                         if label_el:
@@ -616,7 +851,6 @@ def parse_raw_html(raw_page, min_content_chars=150):
             else:
                 box.decompose()
 
-        # Convert Minecraft dialogue and boxed callout sections into Markdown blockquotes
         for dialogue_box in soup.select(".textsection-boxed, .mcdialogue"):
             if not dialogue_box.parent:
                 continue
@@ -644,7 +878,6 @@ def parse_raw_html(raw_page, min_content_chars=150):
             else:
                 dialogue_box.decompose()
 
-        # Flatten tabber containers while preserving each tab's data-title as a subheading
         for tab in reversed(soup.select(".tabbertab")):
             tab_title = (tab.get("data-title") or tab.get("title") or "").strip()
 
@@ -672,12 +905,10 @@ def parse_raw_html(raw_page, min_content_chars=150):
         for tabber in soup.select(".tabber, .tabber-container"):
             tabber.unwrap()
 
-        # Unwrap inline formatting elements to unify text streams within paragraphs
         inline_tags = ["a", "span", "b", "strong", "i", "em", "small", "code", "abbr"]
         for tag in soup.find_all(inline_tags):
             tag.unwrap()
 
-        # Replace <p> tags with inline merged text blocks (splitting long prose blocks into distinct pieces)
         for p in soup.find_all("p"):
             br_tags = p.find_all("br")
             in_boxed_or_collapsible = p.find_parent(class_=["textsection", "mw-collapsible"]) is not None
@@ -697,7 +928,6 @@ def parse_raw_html(raw_page, min_content_chars=150):
                     prose_blocks = _split_long_prose(p_text, max_len=550)
                     p.replace_with(soup.new_string("\n" + "\n\n".join(prose_blocks) + "\n"))
 
-        # Process <dt> definition terms outside tables as subheadings nested under the active section
         for dt in soup.find_all("dt"):
             if not dt.find_parent("table"):
                 dt_text = " ".join(dt.get_text().split())
@@ -707,14 +937,12 @@ def parse_raw_html(raw_page, min_content_chars=150):
                     level = "#" * min(prev_level + 1, 6)
                     dt.replace_with(soup.new_string(f"\n\n{level} {page_title} - {dt_text}\n\n"))
 
-        # Process <dd> definition list items outside tables as bullet points
         for dd in soup.find_all("dd"):
             if not dd.find_parent("table"):
                 dd_text = " ".join(dd.get_text().split())
                 if dd_text:
                     dd.replace_with(soup.new_string(f"\n• {dd_text}\n"))
 
-        # Process <li> elements bottom-up so nested lists keep their hierarchy
         for li in reversed(soup.find_all("li")):
             if not li.find_parent("table"):
                 depth = max(0, len(li.find_parents(["ul", "ol"])) - 1)
@@ -725,7 +953,6 @@ def parse_raw_html(raw_page, min_content_chars=150):
                     child_block = ("\n" + "\n".join(lines[1:])) if len(lines) > 1 else ""
                     li.replace_with(soup.new_string(f"\n{indent}• {own_text}{child_block}\n"))
 
-        # Drop empty headings left behind after stripping banners, empty tables, or invisible glyphs
         invisible_chars_re = re.compile(r"[\uE000-\uF8FF\u200B-\u200F\u202A-\u202E\uFEFF\s]+")
         for level_num in (5, 4, 3, 2):
             for h in list(soup.find_all(f"h{level_num}")):
@@ -755,7 +982,6 @@ def parse_raw_html(raw_page, min_content_chars=150):
                 if not has_content:
                     target_node.decompose()
 
-        # Format remaining page headings cleanly into Markdown headers with the item title context
         for h in soup.find_all(["h2", "h3", "h4", "h5"]):
             if not h.parent or h.attrs is None:
                 continue
@@ -764,7 +990,6 @@ def parse_raw_html(raw_page, min_content_chars=150):
                 level = "#" * int(h.name[1])
                 h.replace_with(soup.new_string(f"\n\n{level} {page_title} - {h_text}\n\n"))
 
-        # Format HTML Tables into .md tables for structured RAG context
         orphan_arrow_row_re = re.compile(r"^[\s→←↑↓↔➜➔➤|•·\-–—/\\]*$")
         for table in soup.find_all("table"):
             rows = table.find_all("tr")
@@ -800,7 +1025,6 @@ def parse_raw_html(raw_page, min_content_chars=150):
                     for br in cell.find_all("br"):
                         br.replace_with("\n")
 
-                    # Preserve word boundaries between adjacent block/flex children.
                     for block in cell.find_all(["div", "p"]):
                         block.insert_before(" ")
 
@@ -822,7 +1046,6 @@ def parse_raw_html(raw_page, min_content_chars=150):
 
                 fill_active_spans()
 
-                # Skip empty rows or orphan sprite-diagram arrow rows (e.g. `→ → → | → → →` on Regeneration Potion)
                 if cols and any(cols) and not all(orphan_arrow_row_re.fullmatch(c) for c in cols):
                     table_matrix.append(cols)
 
@@ -861,29 +1084,24 @@ def parse_raw_html(raw_page, min_content_chars=150):
                     table_markdown = "\n\n" + "\n".join(md_table) + "\n\n"
                     table.replace_with(soup.new_string(table_markdown))
 
-        # Output structured text
         clean_text = soup.get_text(separator="\n")
         clean_text = re.sub(r'[\uE000-\uF8FF]', '', clean_text)
 
-        # Clean up mathematical alphanumeric symbols
         clean_text = re.sub(
             r'[\U0001D400-\U0001D7FF]+',
             lambda m: unicodedata.normalize('NFKC', m.group(0)),
             clean_text
         )
 
-        # Strip zero-width & directional marks and normalise Unicode spaces
         clean_text = re.sub(r'[\u200B-\u200F\u202A-\u202E\uFEFF]', '', clean_text)
         clean_text = re.sub(r'[\u00A0\u1680\u2000-\u200A\u202F\u205F\u3000]', ' ', clean_text)
 
-        # Filter out stray short non-structural fragments while preserving blank lines between tables
         ignored_exact_lines = {
             "loading calculator...",
             "if the calculator fails to load up, please report to an administrator.",
             "search script not loaded yet.",
             "• tab 1",
         }
-        # Edge case handling
         hex_raw_prefix = "{{CommandPageRow|command=/thehex /hecks /hex|"
         hex_table_lines = [
             "| /thehex <br> /hecks <br> /hex |",
@@ -918,19 +1136,16 @@ def parse_raw_html(raw_page, min_content_chars=150):
         while clean_lines and clean_lines[-1] == "":
             clean_lines.pop()
 
-        # Final post-Markdown cleanup to strip any empty headings that survived DOM extraction
         clean_lines = _strip_empty_markdown_headings(clean_lines)
 
         formatted_content = "\n".join(clean_lines)
         formatted_content = re.sub(r'\s+([,\.\?!])', r'\1', formatted_content)
         formatted_content = re.sub(r'[ \t]{2,}', ' ', formatted_content)
 
-        # Safeguard check for "UI is missing" or "candidate for deletion"
         lower_formatted = formatted_content.lower()
         if "ui is missing" in lower_formatted or "candidate for deletion" in lower_formatted:
             return None
 
-        # Ensure the page has substantive non-heading body content
         non_header_lines = [
             ln for ln in formatted_content.splitlines()
             if ln.strip() and not ln.lstrip().startswith("#")
@@ -943,6 +1158,7 @@ def parse_raw_html(raw_page, min_content_chars=150):
             "action": "parse",
             "page": page_title,
             "prop": "text|revid|pageid",
+            "redirects": 1,
             "format": "json",
         })
 
@@ -951,6 +1167,7 @@ def parse_raw_html(raw_page, min_content_chars=150):
             "title": page_title,
             "revid": revid,
             "content": formatted_content,
+            "links": extracted_links,
             "url": page_url,
             "api_url": f"{API_URL}?{api_query}",
         }
@@ -992,13 +1209,11 @@ def run_smoke_tests(page_data, logger, max_line_chars=1200, max_table_row_chars=
     for idx, line in enumerate(lines, start=1):
         stripped = line.strip()
 
-        # Track whether we are currently inside the Infobox Summary block
         if stripped == "### Infobox Summary":
             in_infobox = True
         elif stripped.startswith("## "):
             in_infobox = False
 
-        # Detect Markdown headers with 0 characters / no content beneath them (ignoring Infobox subheaders)
         header_match = re.match(r"^(#{1,6})\s+(.+)$", stripped)
         if header_match:
             level = len(header_match.group(1))
@@ -1013,7 +1228,6 @@ def run_smoke_tests(page_data, logger, max_line_chars=1200, max_table_row_chars=
         elif stripped:
             empty_headers_stack.clear()
 
-        # Short line check applied strictly to raw prose lines
         is_structural = (
             stripped.startswith("#")
             or stripped.startswith("**")
@@ -1024,13 +1238,11 @@ def run_smoke_tests(page_data, logger, max_line_chars=1200, max_table_row_chars=
         if not is_structural and 0 < len(stripped) < 10:
             warnings.append(f"SHORT_PROSE_LINE (line {idx}, len={len(stripped)}): '{stripped}'")
 
-        # Excessive single-line length (catches unsplit widgets/lists before chunking)
         is_table_row = stripped.startswith("|") and stripped.endswith("|")
         line_limit = max_table_row_chars if is_table_row else max_line_chars
         if len(stripped) > line_limit:
             warnings.append(f"EXCESSIVE_LINE_LENGTH (line {idx}, len={len(stripped)} > {line_limit})")
 
-        # Broken Markdown table column consistency (ignoring escaped `\|` pipes inside cells)
         if is_table_row:
             unescaped_row = re.sub(r"\\\|", "", stripped)
             col_count = unescaped_row.count("|") - 1
@@ -1040,11 +1252,9 @@ def run_smoke_tests(page_data, logger, max_line_chars=1200, max_table_row_chars=
         else:
             prev_table_cols = None
 
-    # Catch any empty headers left at the very end of the document
     for h_line, _, h_text in empty_headers_stack:
         warnings.append(f"EMPTY_HEADER (line {h_line}): '{h_text}'")
 
-    # Leaked HTML markup (checks real HTML tag names, ignoring Minecraft placeholders like <visitor>)
     html_tags = (
         r"div|span|p|a|img|table|tr|td|th|thead|tbody|ul|ol|li|dl|dt|dd|"
         r"h[1-6]|b|strong|i|em|u|s|small|sub|sup|code|pre|blockquote|hr|style|script|font|center"
@@ -1053,7 +1263,6 @@ def run_smoke_tests(page_data, logger, max_line_chars=1200, max_table_row_chars=
     if leaked_html:
         warnings.append(f"LEAKED_HTML ({len(leaked_html)} matches): {leaked_html[:3]}")
 
-    # Leaked raw LaTeX commands or unnormalised Mathematical Unicode
     leaked_latex = re.findall(r"\\(?:frac|sum|text|mathbf|begin|end|times|left|right)\b", content)
     if leaked_latex:
         warnings.append(f"LEAKED_LATEX ({len(leaked_latex)} matches): {leaked_latex[:3]}")
@@ -1068,7 +1277,7 @@ def run_smoke_tests(page_data, logger, max_line_chars=1200, max_table_row_chars=
     return warnings
 
 
-# === API LEVEL ===
+# === API LEVEL & CACHE SYNCHRONISATION ===
 IGNORED_TITLE_SUFFIXES = ("/collection_ui", "_collection_ui", "/collection ui", "/ui", "/alpha", "/year")
 
 
@@ -1094,14 +1303,12 @@ def _api_get_with_backoff(session, params, max_retries=4, base_backoff=2.0):
     return response
 
 
-# Ignore ADMIN, UI, Alpha, Changelog, and any Year XXX pages
 def should_ignore_title(title):
     lower_title = title.strip().lower()
     if lower_title == "changelog" or lower_title.startswith("changelog/"):
         return True
     if lower_title.endswith(IGNORED_TITLE_SUFFIXES):
         return True
-    # Ignore any page ending in /Year XXX or containing Year XXX anywhere in the title
     if re.search(r"(?:^|[/\s_-])year\s*\d+", lower_title) or "/year" in lower_title:
         return True
     if re.search(r"\badmin\b", lower_title):
@@ -1116,50 +1323,76 @@ def get_single_page(title, db_path=DB_PATH, force_refresh=False):
     raw_page = fetch_raw_page(title, db_path=db_path, force_refresh=force_refresh)
     if not raw_page:
         return None
-    return parse_raw_html(raw_page)
+    parsed = parse_raw_html(raw_page)
+    if parsed:
+        save_page_links(parsed["page_id"], parsed["title"], parsed["links"], db_path=db_path)
+    else:
+        # Page became a stub/WIP/deletion candidate; remove any stale copy
+        delete_stale_pages([raw_page["page_id"]], db_path=db_path)
+    return parsed
 
 
-def fetch_allpages_titles(limit=100, session=None, seed=None, delay=0.5):
+def fetch_allpages_metadata(limit=None, session=None, delay=0.4):
+    """
+    Fetch canonical non-redirect pages along with their live `pageid` and `lastrevid`
+    in batches of 500 so local SQLite revisions can be diffed without re-downloading HTML.
+    """
     if session is None:
         session = requests.Session(impersonate="chrome120")
         session.headers.update(HEADERS)
 
-    titles = []
-    apcontinue = None
-    fetch_all = seed is not None or limit is None
+    pages_meta = {}
+    gapcontinue = None
+    fetch_all = limit is None
 
-    while fetch_all or len(titles) < limit:
-        batch_size = 500 if fetch_all else min(500, limit - len(titles))
+    while fetch_all or len(pages_meta) < limit:
+        batch_size = 500 if fetch_all else min(500, limit - len(pages_meta))
         params = {
             "action": "query",
-            "list": "allpages",
-            "apnamespace": 0,
-            "apfilterredir": "nonredirects",
-            "aplimit": batch_size,
+            "generator": "allpages",
+            "gapnamespace": 0,
+            "gapfilterredir": "nonredirects",
+            "gaplimit": batch_size,
+            "prop": "info",
             "format": "json",
         }
-        if apcontinue:
-            params["apcontinue"] = apcontinue
+        if gapcontinue:
+            params["gapcontinue"] = gapcontinue
 
         response = _api_get_with_backoff(session, params)
         if response.status_code != 200:
-            print(f"[!] allpages HTTP Error {response.status_code}")
+            print(f"[!] generator=allpages HTTP Error {response.status_code}")
             break
 
         data = response.json()
-        pages = data.get("query", {}).get("allpages", [])
-        titles.extend(
-            page["title"]
-            for page in pages
-            if not should_ignore_title(page["title"])
-        )
+        pages_dict = data.get("query", {}).get("pages", {})
+        for info in pages_dict.values():
+            pid = info.get("pageid")
+            title = info.get("title", "")
+            revid = info.get("lastrevid")
+            if pid is None or not title or revid is None:
+                continue
+            if should_ignore_title(title):
+                continue
+            pages_meta[int(pid)] = {
+                "page_id": int(pid),
+                "title": title,
+                "revid": int(revid),
+            }
 
-        apcontinue = data.get("continue", {}).get("apcontinue")
-        if not apcontinue:
+        gapcontinue = data.get("continue", {}).get("gapcontinue")
+        if not gapcontinue:
             break
 
         if delay > 0:
             time.sleep(delay)
+
+    return pages_meta
+
+
+def fetch_allpages_titles(limit=100, session=None, seed=None, delay=0.5):
+    meta = fetch_allpages_metadata(limit=None if seed is not None else limit, session=session, delay=delay)
+    titles = [info["title"] for info in sorted(meta.values(), key=lambda x: x["page_id"])]
 
     if seed is not None:
         rng = random.Random(seed)
@@ -1168,6 +1401,212 @@ def fetch_allpages_titles(limit=100, session=None, seed=None, delay=0.5):
         rng.shuffle(titles)
 
     return titles
+
+
+_LINK_STRIP_SELECTORS = ", ".join([
+    ".mw-editsection", ".toc", "style", "script",
+    ".reference", ".reflist", ".catlinks", ".vertical-navbox",
+    "#catlinks", ".printfooter", ".mw-authority-control",
+    ".navbox", ".navbox-container", ".navbox-inner", ".navbox-subgroup",
+    "table.navbox", "div.navbox", ".navbox-styles",
+    "sup", ".inline-template", ".noprint",
+    ".hatnote", ".mcui", ".mcui-Chest", ".tabbernav",
+    ".countdownbox", ".widgetbox", "cite", ".nomobile",
+    ".sbte-clock", "[class*='sbte-clock']",
+])
+
+_UNWANTED_LINK_SECTIONS = {
+    "history", "trivia", "navigation", "references",
+    "gallery", "external links", "dialogue", "profit tables",
+    "interface", "items", "calculator", "search",
+}
+
+
+def extract_links_fast(raw_page):
+    """Lightweight DOM pass that extracts 1-hop wiki links without full Markdown rendering."""
+    page_title = raw_page["title"]
+    if should_ignore_title(page_title):
+        return []
+
+    try:
+        soup = BeautifulSoup(raw_page["raw_html"], "lxml")
+    except Exception:
+        soup = BeautifulSoup(raw_page["raw_html"], "html.parser")
+
+    for el in soup.select(_LINK_STRIP_SELECTORS):
+        el.decompose()
+
+    for heading in soup.find_all(["h2", "h3", "h4"]):
+        if not heading.parent or heading.attrs is None:
+            continue
+        heading_id = (heading.get("id") or "").lower()
+        heading_text = heading.get_text(strip=True).lower()
+        curr_level = int(heading.name[1])
+
+        if any(sec in heading_id or sec in heading_text for sec in _UNWANTED_LINK_SECTIONS):
+            target_node = (
+                heading.parent
+                if heading.parent and "mw-heading" in (heading.parent.get("class") or [])
+                else heading
+            )
+            curr = target_node.next_sibling
+            while curr:
+                next_node = curr.next_sibling
+                curr_name = getattr(curr, "name", None)
+                if curr_name in ("h2", "h3", "h4") and int(curr_name[1]) <= curr_level:
+                    break
+                if curr_name == "div" and "mw-heading" in (curr.get("class") or []):
+                    inner_h = curr.find(["h2", "h3", "h4"])
+                    if inner_h and int(inner_h.name[1]) <= curr_level:
+                        break
+                if hasattr(curr, "decompose"):
+                    curr.decompose()
+                curr = next_node
+            target_node.decompose()
+
+    return _extract_wiki_links(soup, page_title)
+
+
+def rebuild_link_graph(db_path=DB_PATH, force=False):
+    """Populate `page_links` offline from `raw_html` rows stored in SQLite."""
+    init_db(db_path)
+    total_edges = 0
+    total_pages = 0
+
+    with _connect_db(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        already_linked = set()
+        if not force:
+            already_linked = {
+                r[0] for r in conn.execute("SELECT DISTINCT from_page_id FROM page_links").fetchall()
+            }
+
+        total_rows = conn.execute("SELECT COUNT(*) FROM pages").fetchone()[0]
+        print(f"[*] Scanning {total_rows} cached pages ({len(already_linked)} already have links)...", flush=True)
+
+        cursor = conn.execute("SELECT page_id, title, raw_html FROM pages ORDER BY page_id")
+        for idx, row in enumerate(cursor, start=1):
+            pid = row["page_id"]
+            if not force and pid in already_linked:
+                continue
+
+            links = extract_links_fast(dict(row))
+            save_page_links(pid, row["title"], links, db_path=db_path, conn=conn)
+            total_edges += len(links)
+            total_pages += 1
+
+            if idx % 250 == 0:
+                conn.commit()
+                print(
+                    f"[*] Progress: {idx}/{total_rows} scanned | {total_pages} newly linked ({total_edges} edges)",
+                    flush=True,
+                )
+
+        conn.commit()
+
+    print(f"[*] Rebuilt 1-hop link graph: {total_edges} new edges across {total_pages} pages.", flush=True)
+    return {"pages": total_pages, "edges": total_edges}
+
+
+def sync_wiki_cache(db_path=DB_PATH, delay=0.15):
+    """
+    Reconcile the local SQLite cache against live MediaWiki `pageid` + `lastrevid` metadata:
+    1. Prune cached `page_id`s that were deleted, converted into redirects, or now ignored.
+    2. Re-fetch and re-parse ONLY pages whose `revid` increased (e.g. post-update edits)
+       or newly created canonical pages.
+    3. Refresh `page_links` for every updated/added page.
+    Returns deleted and dirty `page_id`s so ChromaDB/FTS5 can purge and re-index them.
+    """
+    logger = setup_error_logger()
+    init_db(db_path)
+    session = requests.Session(impersonate="chrome120")
+    session.headers.update(HEADERS)
+
+    print("[*] Fetching live MediaWiki page & revision index...")
+    live_meta = fetch_allpages_metadata(limit=None, session=session, delay=min(delay, 0.4))
+    if not live_meta:
+        raise RuntimeError("Aborting sync: MediaWiki returned 0 live pages (possible network or rate-limit failure).")
+
+    with _connect_db(db_path) as conn:
+        cached_rows = conn.execute("SELECT page_id, title, revid FROM pages").fetchall()
+        cached_meta = {
+            int(pid): {"page_id": int(pid), "title": title, "revid": int(revid)}
+            for pid, title, revid in cached_rows
+        }
+
+        stale_ids = sorted(set(cached_meta.keys()) - set(live_meta.keys()))
+        deleted_count = delete_stale_pages(stale_ids, db_path=db_path, conn=conn)
+        conn.commit()
+
+    if deleted_count:
+        print(f"[~] Pruned {deleted_count} obsolete/redirected/deleted page(s) from {db_path}.")
+
+    to_fetch = []
+    unchanged_count = 0
+    for pid, live_info in sorted(live_meta.items()):
+        cached_info = cached_meta.get(pid)
+        if cached_info is None or cached_info["revid"] != live_info["revid"] or cached_info["title"] != live_info["title"]:
+            to_fetch.append((pid, live_info["title"], cached_info is None))
+        else:
+            unchanged_count += 1
+
+    print(
+        f"[*] Sync diff: {unchanged_count} unchanged | {len(to_fetch)} new/updated | {deleted_count} deleted"
+    )
+
+    updated_ids = []
+    added_ids = []
+    extra_deleted_ids = list(stale_ids)
+
+    with _connect_db(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        for idx, (pid, title, is_new) in enumerate(to_fetch, start=1):
+            raw_page, _ = fetch_raw_page(
+                title,
+                db_path=db_path,
+                force_refresh=True,
+                session=session,
+                return_cache_flag=True,
+                conn=conn,
+            )
+            if not raw_page:
+                logger.warning(f"[{title} | ID:{pid}] SYNC_FETCH_FAILED")
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+
+            parsed = parse_raw_html(raw_page)
+            if not parsed:
+                delete_stale_pages([raw_page["page_id"]], db_path=db_path, conn=conn)
+                extra_deleted_ids.append(raw_page["page_id"])
+                print(f"[~] ({idx}/{len(to_fetch)}) Pruned '{title}' (became empty/WIP/deletion candidate)")
+            else:
+                save_page_links(parsed["page_id"], parsed["title"], parsed["links"], db_path=db_path, conn=conn)
+                warnings = run_smoke_tests(parsed, logger)
+                status = f"WARN ({len(warnings)})" if warnings else "PASS"
+                tag = "NEW" if is_new else "UPD"
+                print(
+                    f"[{tag}] ({idx}/{len(to_fetch)}) {parsed['title']} "
+                    f"| revid={parsed['revid']} | links={len(parsed['links'])} | Smoke: {status}"
+                )
+                if is_new:
+                    added_ids.append(parsed["page_id"])
+                else:
+                    updated_ids.append(parsed["page_id"])
+
+            if idx % 25 == 0:
+                conn.commit()
+            if delay > 0:
+                time.sleep(delay)
+
+        conn.commit()
+
+    return {
+        "unchanged_count": unchanged_count,
+        "updated_page_ids": updated_ids,
+        "added_page_ids": added_ids,
+        "deleted_page_ids": sorted(set(extra_deleted_ids)),
+    }
 
 
 def get_batch_pages(
@@ -1192,7 +1631,7 @@ def get_batch_pages(
         print(f"[*] Retrieved {len(titles)} titles via allpages.\n")
 
     results = []
-    with sqlite3.connect(db_path) as conn:
+    with _connect_db(db_path) as conn:
         conn.row_factory = sqlite3.Row
         for idx, title in enumerate(titles, start=1):
             if should_ignore_title(title):
@@ -1220,17 +1659,21 @@ def get_batch_pages(
 
             page_data = parse_raw_html(raw_page)
             if not page_data:
+                if not from_cache:
+                    delete_stale_pages([raw_page["page_id"]], db_path=db_path, conn=conn)
+                    conn.commit()
                 print(f"[~] ({idx}/{len(titles)}) Skipped '{title}' (ignored / empty / WIP / deletion page)")
             else:
+                save_page_links(page_data["page_id"], page_data["title"], page_data["links"], db_path=db_path, conn=conn)
+                conn.commit()
                 warnings = run_smoke_tests(page_data, logger)
                 status = f"WARN ({len(warnings)} issues logged)" if warnings else "PASS"
                 print(
                     f"[+] ({idx}/{len(titles)}) {page_data['title']} "
-                    f"| Chars: {len(page_data['content'])} | Smoke Test: {status}"
+                    f"| Chars: {len(page_data['content'])} | Links: {len(page_data['links'])} | Smoke Test: {status}"
                 )
                 results.append(page_data)
 
-            # Sleep ONLY after an actual HTTP API call (never for SQLite cache hits)
             if not from_cache and delay > 0:
                 time.sleep(delay)
 
@@ -1238,7 +1681,18 @@ def get_batch_pages(
 
 
 if __name__ == "__main__":
-    batch_results = get_batch_pages(limit=None, delay=0.5, seed=42, offline_only=False)
-    print("\n" + "=" * 80)
-    print(f"BATCH COMPLETE: {len(batch_results)} valid pages parsed. Check '{LOG_PATH}' for any warnings.")
-    print("=" * 80)
+    if "--rebuild-links" in sys.argv:
+        force_flag = "--force" in sys.argv
+        stats = rebuild_link_graph(force=force_flag)
+        print(f"[*] Done: {stats['edges']} edges across {stats['pages']} cached pages.")
+    else:
+        sync_summary = sync_wiki_cache(delay=0.15)
+        print("\n" + "=" * 80)
+        print(
+            f"SYNC COMPLETE: {sync_summary['unchanged_count']} unchanged | "
+            f"{len(sync_summary['updated_page_ids'])} updated | "
+            f"{len(sync_summary['added_page_ids'])} added | "
+            f"{len(sync_summary['deleted_page_ids'])} deleted. "
+            f"Check '{LOG_PATH}' for any warnings."
+        )
+        print("=" * 80)
