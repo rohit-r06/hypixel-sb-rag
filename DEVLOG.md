@@ -279,3 +279,9 @@ So we need to come up with solutions:
 But ultimately, this is just an iteration that is built off the same issue. Qwen and MiniLM are inherently weak models, limited by their parameterisation. The only way to get around this is to make their job easier by parsing and encoding information in a more digestible way for MiniLM to encode.
 
 I initially thought that we should use a graphical neural network or have some form of graphical representation to connect bits of knowledge together so that we can create multi-step reasoning by hand without needing a powerful model that already has multi-step reasoning, but the easiest way to go about this is to check the `<a href>` links in the pages and connect information like that. We only need one lookahead token, and we've got two-step reasoning, which should refine the accuracy significantly. But that means we need to change the logic in `scraper.py`. We're already storing the raw HTML in the Hypixel cache; we just need to make it so parsed pages are now connected.
+
+---
+# Day 15
+
+Now as part of the scraping, we are building a linked connection based on the pages. Now comes the ultimate scary part, injecting the 1-hop link expansion into the embeddings and seeing if it's actually going to know if the connections are linked up. I'm going to clarify this a little bit more because ultimately relying on a model to encode embeddings is kind of scary because it's not deterministic and you ultimately operate it like a black box. So I'll see if there's a way for some level of traceability/explainability so I can ensure that a linked structure is gonna help.
+

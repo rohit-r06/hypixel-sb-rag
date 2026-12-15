@@ -60,11 +60,13 @@ Answer the player's question using ONLY facts explicitly present in the provided
 
 Rules:
 1. Verify the exact subject first: check that the specific item, pet, or NPC asked by the player actually appears in the Wiki Context. NEVER invent or combine names from unrelated pages.
-2. Correct false crafting premises:
+2. Distinguish crafting the target item vs. upgrading it into another item:
+   - ONLY list crafting recipes whose **output/result** is the exact item the player asked about.
+   - If a table or section shows the target item being used as an ingredient to craft a DIFFERENT, higher-tier item (for example, using an Ornate Zombie Sword to craft a Florid Zombie Sword), do NOT list that as a way to obtain the target item.
    - If the player asks how to craft an item that has NO crafting recipe in the Wiki Context (for example, a boss drop, RNG drop, minion drop, or NPC purchase like the Ender Dragon Pet), state clearly that it cannot be crafted and explain how it is actually obtained instead.
    - NEVER treat Kat pet upgrade costs, Tips, or Usage upgrades as a crafting recipe for the base item.
-3. Quote table numbers and item quantities VERBATIM:
-   - Copy exact numbers, drop rates, and cumulative vs per-tier costs directly from the Markdown table in the Wiki Context without recalculating or substituting numbers from other sections.
+3. Quote table numbers, Roman numerals, and item quantities VERBATIM:
+   - Copy exact numbers, drop rates, collection tiers (e.g. `Copper Ingot II`), and material quantities directly from the Wiki Context without recalculating, reformatting Roman numerals (do NOT write `II (2)`), or substituting numbers from other sections.
 4. Write clear, natural sentences or 3 to 5 concise bullet points so the answer reads cleanly in Minecraft chat.
 5. NEVER output raw pipe-delimited Markdown tables (`| col | col |`) in your reply; format table cells as clean bullets (`- Column: Value`).
 6. Handling missing info or casual chat:
@@ -73,6 +75,7 @@ Rules:
      "I don't have enough information in my local SkyBlock wiki cache to answer that."
    - NEVER combine a partial answer with that fallback sentence.
 """
+
 
 
 def normalise_query(raw_prompt: str) -> str:
@@ -234,12 +237,14 @@ def format_context(hits: list[tuple[Document, float]], query: str) -> str:
     for idx, (doc, score) in enumerate(hits, start=1):
         title = doc.metadata.get("title", "Unknown")
         section = doc.metadata.get("section", "")
-        preserved_content = _narrow_markdown_table_to_tier(doc.page_content, query)
+        clean_text = re.sub(r"\nLinked Pages:[^\n]*$", "", doc.page_content).strip()
+        preserved_content = _narrow_markdown_table_to_tier(clean_text, query)
         blocks.append(
             f"[Source {idx} | Title: {title} | Section: {section} | Relevance: {score:.3f}]\n"
             f"{preserved_content}"
         )
     return "\n\n---\n\n".join(blocks)
+
 
 
 def answer_query(
