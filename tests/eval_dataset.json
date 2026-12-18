@@ -1,14 +1,7 @@
 [
   {
-    "id": "golem_pet_drop",
-    "query": "how do you get a golem pet",
-    "expected_titles": ["Golem Pet"],
-    "expected_keywords": ["End Stone Protector", "Zealot", "2%"],
-    "strict_title_precision": false,
-    "should_answer": true
-  },
-  {
     "id": "flower_minion_t12",
+    "category": "minion_table",
     "query": "how do i get a tier xii flower minion",
     "expected_titles": ["Flower Minion", "Minions"],
     "expected_keywords": ["Museum Milestone 10"],
@@ -17,6 +10,7 @@
   },
   {
     "id": "flower_minion_t1",
+    "category": "minion_table",
     "query": "how do i get a flower minion",
     "expected_titles": ["Flower Minion", "Minions"],
     "expected_keywords": ["Dark Auction"],
@@ -25,6 +19,7 @@
   },
   {
     "id": "odger",
+    "category": "npc_vendor",
     "query": "what rewards can you get from odger",
     "expected_titles": ["Odger"],
     "expected_keywords": ["Hunter Armor", "Tooth"],
@@ -33,6 +28,7 @@
   },
   {
     "id": "red_claw_talisman",
+    "category": "slayer",
     "query": "how do i get a red claw talisman",
     "expected_titles": ["Red Claw Talisman"],
     "expected_keywords": ["Wolf Slayer"],
@@ -41,6 +37,7 @@
   },
   {
     "id": "false_positive_1",
+    "category": "false_positive",
     "query": "how do i get the quantum voidling relic",
     "expected_titles": [],
     "expected_keywords": ["don't have enough information"],
@@ -49,6 +46,7 @@
   },
   {
     "id": "false_positive_2",
+    "category": "false_positive",
     "query": "how do i defeat jerry",
     "expected_titles": [],
     "expected_keywords": ["don't have enough information"],
@@ -56,7 +54,35 @@
     "should_answer": false
   },
   {
+    "id": "false_positive_3",
+    "category": "false_positive",
+    "query": "how do i craft the hyperion voidblade mk ii",
+    "expected_titles": [],
+    "expected_keywords": ["don't have enough information"],
+    "strict_title_precision": false,
+    "should_answer": false
+  },
+  {
+    "id": "false_positive_4",
+    "category": "false_positive",
+    "query": "what collection unlocks the netherite elytra",
+    "expected_titles": [],
+    "expected_keywords": ["don't have enough information"],
+    "strict_title_precision": false,
+    "should_answer": false
+  },
+  {
+    "id": "false_positive_5",
+    "category": "false_positive",
+    "query": "where does the frostfire dragon spawn in crystal hollows",
+    "expected_titles": [],
+    "expected_keywords": ["don't have enough information"],
+    "strict_title_precision": false,
+    "should_answer": false
+  },
+  {
     "id": "bluetooth_ring",
+    "category": "crafting",
     "query": "how do i get a bluetooth ring",
     "expected_titles": ["Bluetooth Ring"],
     "excluded_titles": ["Bluertooth Ring"],
@@ -71,10 +97,392 @@
   },
   {
     "id": "ornate_zombie_sword",
+    "category": "crafting_direction",
     "query": "how do i obtain the ornate zombie sword",
     "expected_titles": ["Ornate Zombie Sword", "Zombie Sword"],
+    "excluded_sections": ["Essence Crafting"],
     "expected_keywords": ["Golden Powder", "Zombie Sword", "Enchanted Gold Block"],
-    "excluded_keywords": ["Healing Tissue", "Weaponsmith"],
+    "excluded_keywords": ["Healing Tissue", "Weaponsmith", "Undead Essence"],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "golemheart_ripper",
+    "category": "crafting_direction",
+    "query": "how do you obtain the golemheart ripper",
+    "expected_titles": ["Golemheart Ripper"],
+    "excluded_sections": ["Essence Crafting"],
+    "expected_keywords": ["Copper Ingot", "Stick"],
+    "excluded_keywords": ["Golemheart Extractor", "II (2)"],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "zombie_sword_obtain",
+    "category": "crafting_direction",
+    "query": "how do i craft the zombie sword",
+    "expected_titles": ["Zombie Sword"],
+    "excluded_sections": ["Essence Crafting"],
+    "expected_keywords": ["Stick"],
+    "any_of_keywords": [["zombie's heart", "zombie heart"]],
+    "excluded_keywords": ["Golden Powder", "Healing Tissue", "Florid Zombie Sword"],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "florid_zombie_sword",
+    "category": "crafting_direction",
+    "query": "how do i craft the florid zombie sword",
+    "expected_titles": ["Florid Zombie Sword", "Ornate Zombie Sword"],
+    "excluded_sections": ["Essence Crafting"],
+    "expected_keywords": ["Ornate Zombie Sword", "Healing Tissue", "24"],
+    "excluded_keywords": ["Undead Essence"],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "aspect_of_the_void",
+    "category": "crafting_direction",
+    "query": "how do i craft the aspect of the void",
+    "expected_titles": ["Aspect of the Void", "Aspect of the End"],
+    "expected_keywords": ["Aspect of the End", "Null Ovoid", "32"],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "ornate_zombie_sword_essence",
+    "category": "upgrade_essence",
+    "query": "how much undead essence do i need to 5 star an ornate zombie sword",
+    "expected_titles": ["Ornate Zombie Sword"],
+    "expected_sections": ["Essence Crafting"],
+    "expected_keywords": ["Undead Essence", "400"],
+    "any_of_keywords": [["35,000", "35000"]],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "ornate_zombie_sword_used_for",
+    "category": "used_in",
+    "query": "what is the ornate zombie sword used to craft",
+    "expected_titles": ["Ornate Zombie Sword", "Florid Zombie Sword"],
+    "expected_keywords": ["Florid Zombie Sword"],
+    "any_of_keywords": [["healing tissue", "24"]],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "aote_used_for",
+    "category": "used_in",
+    "query": "what is the aspect of the end used to craft",
+    "expected_titles": ["Aspect of the End", "Aspect of the Void"],
+    "expected_keywords": ["Aspect of the Void"],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "zombie_sword_used_for",
+    "category": "used_in",
+    "query": "what is the zombie sword used to craft",
+    "expected_titles": ["Zombie Sword", "Ornate Zombie Sword"],
+    "expected_keywords": ["Ornate Zombie Sword"],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "golem_sword_obtain",
+    "category": "crafting",
+    "query": "how do i craft a golem sword",
+    "expected_titles": ["Golem Sword"],
+    "expected_keywords": ["Enchanted Iron Block", "Stick"],
+    "any_of_keywords": [["2", "iron ingot"]],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "super_compactor_3000",
+    "category": "crafting",
+    "query": "how do i craft a super compactor 3000",
+    "expected_titles": ["Super Compactor 3000"],
+    "expected_keywords": ["Enchanted Cobblestone", "Enchanted Redstone", "Compactor", "224", "32"],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "enchanted_lava_bucket",
+    "category": "crafting",
+    "query": "how do i craft an enchanted lava bucket",
+    "expected_titles": ["Enchanted Lava Bucket"],
+    "expected_keywords": ["Enchanted Coal Block", "Iron Ingot"],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "pigman_sword",
+    "category": "crafting",
+    "query": "how do i craft a pigman sword",
+    "expected_titles": ["Pigman Sword"],
+    "expected_keywords": ["Enchanted Grilled Pork", "Stick", "48"],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "aspect_of_the_end",
+    "category": "crafting",
+    "query": "how do i craft an aspect of the end",
+    "expected_titles": ["Aspect of the End"],
+    "expected_keywords": ["Enchanted Eye of Ender", "Enchanted Diamond"],
+    "excluded_keywords": ["Null Ovoid"],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "treecapitator",
+    "category": "crafting",
+    "query": "how do i craft a treecapitator",
+    "expected_titles": ["Treecapitator"],
+    "expected_keywords": ["Spruce Axe", "Enchanted Jungle Log", "32", "Jungle Log VII"],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "ender_dragon_pet_craft",
+    "category": "non_craftable",
+    "query": "how do i craft an ender dragon pet",
+    "expected_titles": ["Ender Dragon Pet"],
+    "expected_keywords": ["Ender Dragon"],
+    "any_of_keywords": [["cannot", "not craftable", "can't", "no crafting", "drop"]],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "aspect_of_the_dragons_craft",
+    "category": "non_craftable",
+    "query": "how do i craft an aspect of the dragons",
+    "expected_titles": ["Aspect of the Dragons"],
+    "expected_keywords": ["Ender Dragon"],
+    "any_of_keywords": [["cannot", "not craftable", "can't", "no crafting", "drop"]],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "midas_sword_craft",
+    "category": "non_craftable",
+    "query": "how do i craft a midas' sword",
+    "expected_titles": ["Midas' Sword"],
+    "expected_keywords": ["Dark Auction"],
+    "any_of_keywords": [["cannot", "not craftable", "can't", "no crafting", "buy", "auction"]],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "necrons_handle_craft",
+    "category": "non_craftable",
+    "query": "how do i craft a necron's handle",
+    "expected_titles": ["Necron's Handle"],
+    "any_of_keywords": [
+      ["floor vii", "floor 7", "f7", "bedrock chest", "catacombs"]
+    ],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "giants_sword_craft",
+    "category": "non_craftable",
+    "query": "how do i craft a giant's sword",
+    "expected_titles": ["Giant's Sword"],
+    "any_of_keywords": [
+      ["floor vi", "floor 6", "f6", "bedrock chest", "catacombs"]
+    ],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "warden_heart",
+    "category": "drop_rng",
+    "query": "how do you get a warden heart",
+    "expected_titles": ["Warden Heart"],
+    "any_of_keywords": [
+      ["revenant horror", "atoned horror"],
+      ["tier v", "tier 5", "t5", "v"]
+    ],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "judgment_core",
+    "category": "drop_rng",
+    "query": "how do you get a judgment core",
+    "expected_titles": ["Judgement Core"],
+    "expected_keywords": ["Judgement Core", "Voidgloom Seraph"],
+    "any_of_keywords": [["tier iv", "tier 4", "t4", "iv"]],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "overflux_capacitor",
+    "category": "drop_rng",
+    "query": "how do you get an overflux capacitor",
+    "expected_titles": ["Overflux Capacitor"],
+    "expected_keywords": ["Sven Packmaster"],
+    "any_of_keywords": [["tier iv", "tier 4", "t4", "iv"]],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "scatha_pet",
+    "category": "drop_rng",
+    "query": "how do you get a scatha pet",
+    "expected_titles": ["Scatha Pet", "Scatha"],
+    "expected_keywords": ["Scatha"],
+    "any_of_keywords": [["crystal hollows", "hard stone", "worm"]],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "cobblestone_minion_craft",
+    "category": "minion_table",
+    "query": "how do i craft a tier i cobblestone minion",
+    "expected_titles": ["Cobblestone Minion"],
+    "expected_keywords": ["Cobblestone", "Wooden Pickaxe"],
+    "any_of_keywords": [["80"]],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "snow_minion_obtain",
+    "category": "minion_table",
+    "query": "how do i get a snow minion",
+    "expected_titles": ["Snow Minion"],
+    "any_of_keywords": [["gift", "gifts", "white gift", "red gift"]],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "clay_minion_obtain",
+    "category": "minion_table",
+    "query": "how do i unlock the clay minion",
+    "expected_titles": ["Clay Minion", "Clay Ball"],
+    "expected_keywords": ["Clay Ball", "80", "Wooden Shovel"],
+    "any_of_keywords": [["clay ball i"]],
+    "excluded_keywords": ["Clay Minion Upgrade Stones"],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "juju_shortbow_req",
+    "category": "slayer",
+    "query": "what slayer level do i need to use a juju shortbow",
+    "expected_titles": ["Juju Shortbow"],
+    "expected_keywords": ["Enderman Slayer", "5"],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "terminator_req",
+    "category": "slayer",
+    "query": "what slayer level do i need to use a terminator",
+    "expected_titles": ["Terminator"],
+    "expected_keywords": ["Enderman Slayer", "7"],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "axe_of_the_shredded_req",
+    "category": "slayer",
+    "query": "what slayer level do i need to use the halberd of the shredded",
+    "expected_titles": ["Halberd of the Shredded"],
+    "expected_keywords": ["Zombie Slayer", "8"],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "kat_npc",
+    "category": "npc_vendor",
+    "query": "what does kat do in hypixel skyblock",
+    "expected_titles": ["Kat"],
+    "any_of_keywords": [["upgrade", "rarity", "pet"]],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "dark_auction_items",
+    "category": "npc_vendor",
+    "query": "what happens at the dark auction",
+    "expected_titles": ["Dark Auction", "Sirius"],
+    "expected_keywords": ["Coins"],
+    "any_of_keywords": [["sirius", "lucius", "bid", "flower minion", "midas"]],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "maddox_npc",
+    "category": "npc_vendor",
+    "query": "what does maddox the slayer do",
+    "expected_titles": ["Maddox the Slayer", "Maddox"],
+    "expected_keywords": ["Slayer"],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "rogue_sword_obtain",
+    "category": "npc_vendor",
+    "query": "how do i get a rogue sword",
+    "expected_titles": ["Rogue Sword"],
+    "expected_keywords": ["Weaponsmith", "100"],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "magic_find_stat",
+    "category": "stat_mechanic",
+    "query": "what does magic find do in hypixel skyblock",
+    "expected_titles": ["Magic Find"],
+    "any_of_keywords": [["rare", "drop", "5%"]],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "ferocity_stat",
+    "category": "stat_mechanic",
+    "query": "what does ferocity do in hypixel skyblock",
+    "expected_titles": ["Ferocity"],
+    "any_of_keywords": [["strike", "strikes", "extra", "additional", "hit"]],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "bazaar_mechanic",
+    "category": "stat_mechanic",
+    "query": "how do you unlock the bazaar",
+    "expected_titles": ["Bazaar"],
+    "any_of_keywords": [["skyblock level 7", "level 7"]],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "ender_dragon_skin_filter",
+    "category": "skin_suppression",
+    "query": "what are the stats and perks of the ender dragon pet",
+    "expected_titles": ["Ender Dragon Pet"],
+    "excluded_titles": [
+      "Pastel Dragon Skin",
+      "Neon Dragon Skin",
+      "Baby Dragon Skin",
+      "Ender Dragon Pet Skin"
+    ],
+    "any_of_keywords": [["end strike", "one with the dragon", "superior"]],
+    "strict_title_precision": false,
+    "should_answer": true
+  },
+  {
+    "id": "golden_dragon_pet_obtain",
+    "category": "npc_vendor",
+    "query": "how do you obtain the golden dragon pet",
+    "expected_titles": ["Golden Dragon Pet"],
+    "any_of_keywords": [
+      ["500,000,000", "500m", "500 million"],
+      ["dragon's lair", "crystal hollows"]
+    ],
     "strict_title_precision": false,
     "should_answer": true
   }

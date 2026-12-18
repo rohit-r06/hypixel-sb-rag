@@ -308,3 +308,14 @@ There are some ways to get around things:
 - Parallise parse-chunk process
 
 That should reduce the time for the embedding generation proceses from ~1hr to 20-25 minutes, which will be a significant improvement.
+
+Update: The embedding generation time was cut in half, around ~35 minutes which is actually pretty good. Along with some other things:
+- Evaluation test dataset increased to 49 test cases
+- Exposed some underlying issues in RAG pipeline
+
+Issues:
+- Over-refusal for non-craftable items, i.e. saying "I don't have enough information" despite retrieving the most relevant page with all of the information but choosing to ignore 
+- Retrieval of junk titles that contain the words "Hypixel", "Skyblock", "Wiki" and "Minecraft"
+- Obtaining the wrong tabular information 
+- Heading path not passed correctly to chunk classifier
+- Scraper cannot tell apart 1 stars from 5 stars due to filling
