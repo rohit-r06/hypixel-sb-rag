@@ -218,6 +218,20 @@ class ParsingTests(unittest.TestCase):
         self.assertIn("Test_Page", result["url"])
         self.assertIn("Test Page - Overview", result["content"])
 
+    def test_parse_raw_html_falls_back_to_html_parser(self):
+        page = raw_page(html="<p>This page contains substantive article text for parsing and ingestion.</p>")
+        real_beautiful_soup = scraper.BeautifulSoup
+
+        def fail_lxml_then_parse(html, parser):
+            if parser == "lxml":
+                raise ValueError("lxml parser failed")
+            return real_beautiful_soup(html, parser)
+
+        with patch.object(scraper, "BeautifulSoup", side_effect=fail_lxml_then_parse):
+            result = scraper.parse_raw_html(page, min_content_chars=20)
+
+        self.assertIn("substantive article text", result["content"])
+
     def test_parse_raw_html_returns_none_for_ignored_title(self):
         self.assertIsNone(scraper.parse_raw_html(raw_page(title="Changelog/2026")))
 

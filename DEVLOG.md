@@ -298,3 +298,13 @@ Possible solutions that I'll try:
 - Classify the `chunk_role` metadata deterministically with a section heading to clearly separate concerns
 - Add some hard logic in the query section to clarify the concern involved in the prompt
 
+Another key area that needs to be speed up is the embedding generation process:
+- Generating the embeddings themselves is actually a rapid process
+- Going through the database and parsing and generating chunks is the expensive process
+
+There are some ways to get around things:
+- Switch to `lxml` instead of `html.parser`
+- Small fixes such as preloading the markdown splitter and the character splitter
+- Parallise parse-chunk process
+
+That should reduce the time for the embedding generation proceses from ~1hr to 20-25 minutes, which will be a significant improvement.

@@ -9,7 +9,12 @@ Purpose:
 - Return LangChain Document chunks with ChromaDB-ready metadata
 """
 import argparse
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor
+from itertools import islice
 import logging
+import os
+import random
 import re
 import sqlite3
 import sys
@@ -30,8 +35,7 @@ from hypixel_sb_rag.config import (
     DB_PATH,
 )
 from hypixel_sb_rag.ingest.scraper import (
-    get_all_db_titles,
-    get_cached_page,
+    init_db,
     get_single_page,
     parse_raw_html,
     should_ignore_title,
@@ -46,6 +50,55 @@ HEADERS_TO_SPLIT_ON = [
     ("###", "h3"),
     ("####", "h4"),
 ]
+
+_WORKER_MD_SPLITTER: MarkdownHeaderTextSplitter | None = None
+_WORKER_RECURSIVE_SPLITTER: RecursiveCharacterTextSplitter | None = None
+
+
+def _create_splitters(
+    chunk_size: int,
+    chunk_overlap: int,
+) -> tuple[MarkdownHeaderTextSplitter, RecursiveCharacterTextSplitter]:
+    md_splitter = MarkdownHeaderTextSplitter(
+        headers_to_split_on=HEADERS_TO_SPLIT_ON,
+        strip_headers=False,
+    )
+    recursive_splitter = RecursiveCharacterTextSplitter(
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        separators=["\n\n", "\n• ", "\n> ", "\n", ". ", " ", ""],
+        keep_separator=True,
+    )
+    return md_splitter, recursive_splitter
+
+
+def _initialize_chunk_worker(chunk_size: int, chunk_overlap: int) -> None:
+    global _WORKER_MD_SPLITTER, _WORKER_RECURSIVE_SPLITTER
+    _WORKER_MD_SPLITTER, _WORKER_RECURSIVE_SPLITTER = _create_splitters(
+        chunk_size,
+        chunk_overlap,
+    )
+
+
+def _chunk_raw_page(
+    raw_page: dict,
+    chunk_size: int,
+    chunk_overlap: int,
+) -> tuple[dict, list[Document], list[dict]] | None:
+    page_data = parse_raw_html(raw_page)
+    if not page_data:
+        return None
+
+    page_tables: list[dict] = []
+    docs = chunk_page(
+        page_data,
+        chunk_size=chunk_size,
+        chunk_overlap=chunk_overlap,
+        table_records=page_tables,
+        md_splitter=_WORKER_MD_SPLITTER,
+        recursive_splitter=_WORKER_RECURSIVE_SPLITTER,
+    )
+    return page_data, docs, page_tables
 
 
 # === SQLITE KV TABLE STORE ===
@@ -572,6 +625,8 @@ def chunk_page(
     chunk_size: int = CHUNK_SIZE,
     chunk_overlap: int = CHUNK_OVERLAP,
     table_records: list[dict] | None = None,
+    md_splitter: MarkdownHeaderTextSplitter | None = None,
+    recursive_splitter: RecursiveCharacterTextSplitter | None = None,
 ) -> list[Document]:
     """
     Chunk a single parsed wiki page dictionary into LangChain Documents.
@@ -598,16 +653,13 @@ def chunk_page(
     if not content:
         return []
 
-    md_splitter = MarkdownHeaderTextSplitter(
-        headers_to_split_on=HEADERS_TO_SPLIT_ON,
-        strip_headers=False,
-    )
-    recursive_splitter = RecursiveCharacterTextSplitter(
-        chunk_size=chunk_size,
-        chunk_overlap=chunk_overlap,
-        separators=["\n\n", "\n• ", "\n> ", "\n", ". ", " ", ""],
-        keep_separator=True,
-    )
+    if md_splitter is None or recursive_splitter is None:
+        default_md_splitter, default_recursive_splitter = _create_splitters(
+            chunk_size,
+            chunk_overlap,
+        )
+        md_splitter = md_splitter or default_md_splitter
+        recursive_splitter = recursive_splitter or default_recursive_splitter
 
     header_docs = _merge_infobox_sections(md_splitter.split_text(content), max_chars=chunk_size)
     # Tuple: (chunk_text, h_meta, is_table, table_id)
@@ -817,6 +869,7 @@ def chunk_pages(
 ) -> list[Document]:
     """Batch-chunk a list of parsed page dictionaries into LangChain Documents."""
     all_documents: list[Document] = []
+    md_splitter, recursive_splitter = _create_splitters(chunk_size, chunk_overlap)
     for page_data in pages:
         all_documents.extend(
             chunk_page(
@@ -824,6 +877,8 @@ def chunk_pages(
                 chunk_size=chunk_size,
                 chunk_overlap=chunk_overlap,
                 table_records=table_records,
+                md_splitter=md_splitter,
+                recursive_splitter=recursive_splitter,
             )
         )
     return all_documents
@@ -1001,8 +1056,7 @@ def get_batch_chunks(
         )
     )
     logger.addHandler(file_handler)
-    titles = get_all_db_titles(db_path=db_path, limit=limit, seed=seed)
-    print(f"[*] Loaded {len(titles)} titles directly from {db_path} for batch chunking.\n")
+    print(f"[*] Streaming cached pages from {db_path} for batch chunking.\n")
 
     all_documents: list[Document] = []
     all_table_records: list[dict] = []
@@ -1013,58 +1067,101 @@ def get_batch_chunks(
     pages_with_warnings = 0
     total_warnings = 0
 
+    def consume_result(result) -> None:
+        nonlocal pages_chunked, pages_skipped, pages_with_warnings, total_warnings
+        if result is None:
+            pages_skipped += 1
+            return
+
+        page_data, docs, page_tables = result
+        page_table_lookup = {
+            record["table_id"]: record["table_markdown"]
+            for record in page_tables
+        }
+        warnings = run_chunk_smoke_tests(
+            page_data=page_data,
+            docs=docs,
+            logger=logger,
+            chunk_size=chunk_size,
+            seen_chunk_ids=seen_chunk_ids,
+            table_lookup=page_table_lookup,
+        )
+
+        pages_chunked += 1
+        chunked_page_ids.append(int(page_data["page_id"]))
+        all_documents.extend(docs)
+        all_table_records.extend(page_tables)
+        if warnings:
+            pages_with_warnings += 1
+            total_warnings += len(warnings)
+
+    init_db(db_path)
     with sqlite3.connect(db_path) as conn:
         conn.row_factory = sqlite3.Row
-        for idx, title in enumerate(titles, start=1):
-            if should_ignore_title(title):
-                pages_skipped += 1
-                continue
+        page_cursor = conn.execute(
+            "SELECT page_id, title, revid, raw_html FROM pages ORDER BY page_id"
+        )
 
-            raw_page = get_cached_page(title, db_path=db_path, conn=conn)
-            if not raw_page:
-                logger.warning(f"[{title}] CACHE_MISS")
-                pages_skipped += 1
-                continue
+        def valid_pages():
+            for row in page_cursor:
+                if not should_ignore_title(row["title"]):
+                    yield dict(row)
 
-            page_data = parse_raw_html(raw_page)
-            if not page_data:
-                pages_skipped += 1
-                continue
+        if seed is None:
+            raw_pages = valid_pages()
+            if limit is not None:
+                raw_pages = (
+                    list(raw_pages)[:limit]
+                    if limit < 0
+                    else islice(raw_pages, limit)
+                )
+        else:
+            selected_pages = list(valid_pages())
+            selected_titles = [page["title"] for page in selected_pages]
+            rng = random.Random(seed)
+            if limit is not None and limit < len(selected_titles):
+                selected_titles = rng.sample(selected_titles, limit)
+            else:
+                rng.shuffle(selected_titles)
+            pages_by_title = {page["title"]: page for page in selected_pages}
+            raw_pages = (pages_by_title[title] for title in selected_titles)
 
-            page_tables: list[dict] = []
-            docs = chunk_page(
-                page_data,
-                chunk_size=chunk_size,
-                chunk_overlap=chunk_overlap,
-                table_records=page_tables,
-            )
-            page_table_lookup = {r["table_id"]: r["table_markdown"] for r in page_tables}
+        worker_count = os.cpu_count() or 1
+        max_in_flight = min(worker_count * 2, 32)
+        pending = deque()
+        processed_count = 0
 
-            warnings = run_chunk_smoke_tests(
-                page_data=page_data,
-                docs=docs,
-                logger=logger,
-                chunk_size=chunk_size,
-                seen_chunk_ids=seen_chunk_ids,
-                table_lookup=page_table_lookup,
-            )
+        with ProcessPoolExecutor(
+            max_workers=worker_count,
+            initializer=_initialize_chunk_worker,
+            initargs=(chunk_size, chunk_overlap),
+        ) as executor:
+            for raw_page in raw_pages:
+                pending.append(
+                    executor.submit(
+                        _chunk_raw_page,
+                        raw_page,
+                        chunk_size,
+                        chunk_overlap,
+                    )
+                )
+                if len(pending) < max_in_flight:
+                    continue
 
-            pages_chunked += 1
-            chunked_page_ids.append(int(page_data["page_id"]))
-            all_documents.extend(docs)
-            all_table_records.extend(page_tables)
+                result = pending.popleft().result()
+                processed_count += 1
+                consume_result(result)
 
-            if warnings:
-                pages_with_warnings += 1
-                total_warnings += len(warnings)
+                if processed_count % 250 == 0:
+                    print(f"[+] Processed {processed_count} pages...")
 
-            lengths = [len(d.page_content) for d in docs]
-            len_summary = f"{min(lengths)}..{max(lengths)}" if lengths else "0"
-            status = f"WARN ({len(warnings)} issues logged)" if warnings else "PASS"
-            print(
-                f"[+] ({idx}/{len(titles)}) {page_data['title']} "
-                f"| Chunks: {len(docs)} (kv_tables: {len(page_tables)}, chars: {len_summary}) | Smoke Test: {status}"
-            )
+            while pending:
+                result = pending.popleft().result()
+                processed_count += 1
+                consume_result(result)
+
+                if processed_count % 250 == 0:
+                    print(f"[+] Processed {processed_count} pages...")
 
     if persist_tables:
         save_table_kv_store(

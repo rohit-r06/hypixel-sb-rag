@@ -63,9 +63,21 @@ def load_embedding_model(
 def get_chroma_collection(
     chroma_path: str = CHROMA_PATH,
     collection_name: str = COLLECTION_NAME,
+    reset: bool = False,
 ) -> chromadb.Collection:
     Path(chroma_path).mkdir(parents=True, exist_ok=True)
     client = chromadb.PersistentClient(path=chroma_path)
+    if reset:
+        existing_names = {
+            collection.name if hasattr(collection, "name") else str(collection)
+            for collection in client.list_collections()
+        }
+        if collection_name in existing_names:
+            client.delete_collection(name=collection_name)
+        return client.create_collection(
+            name=collection_name,
+            metadata={"hnsw:space": "cosine"},
+        )
     return client.get_or_create_collection(
         name=collection_name,
         metadata={"hnsw:space": "cosine"},
@@ -272,7 +284,7 @@ def build_vector_index(
     chunk_size: int = CHUNK_SIZE,
     chunk_overlap: int = CHUNK_OVERLAP,
     embed_batch_size: int = 128,
-    upsert_batch_size: int = 2000,
+    upsert_batch_size: int = 512,
     limit: int | None = None,
 ) -> None:
     """
@@ -302,11 +314,6 @@ def build_vector_index(
     print(f"[*] Enriched {enriched_count}/{len(docs)} chunks with 1-hop wiki link context.")
 
     model = load_embedding_model(model_name=model_name)
-    collection = get_chroma_collection(
-        chroma_path=chroma_path,
-        collection_name=collection_name,
-    )
-
     texts = [doc.page_content for doc in docs]
     ids = [str(doc.metadata["chunk_id"]) for doc in docs]
     metadatas = [dict(doc.metadata) for doc in docs]
@@ -323,6 +330,12 @@ def build_vector_index(
     if not np.isfinite(embeddings).all():
         embeddings = np.nan_to_num(embeddings, nan=0.0, posinf=0.0, neginf=0.0)
 
+    collection = get_chroma_collection(
+        chroma_path=chroma_path,
+        collection_name=collection_name,
+        reset=limit is None,
+    )
+
     print(f"[*] Upserting {len(ids)} vectors into ChromaDB ('{chroma_path}/{collection_name}')...")
     for i in range(0, len(ids), upsert_batch_size):
         end = i + upsert_batch_size
@@ -333,10 +346,6 @@ def build_vector_index(
             metadatas=metadatas[i:end],
         )
 
-    pruned_count = 0
-    if limit is None:
-        pruned_count = _prune_stale_chunks(collection, valid_chunk_ids=set(ids))
-
     print(f"[*] Rebuilding SQLite FTS5 keyword index in '{db_path}'...")
     _rebuild_fts_index(docs, db_path=db_path)
 
@@ -345,7 +354,7 @@ def build_vector_index(
     print(
         f"VECTOR + FTS5 INDEX COMPLETE in {elapsed:.1f}s | "
         f"Collection count: {collection.count()} chunks "
-        f"(link-enriched: {enriched_count}, pruned stale: {pruned_count})"
+        f"(link-enriched: {enriched_count}, full rebuild: {limit is None})"
     )
     print("=" * 80)
 
@@ -813,8 +822,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--batch-size",
         type=int,
-        default=128,
-        help="SentenceTransformer encoding batch size (default: 128).",
+        default=256,
+        help="SentenceTransformer encoding batch size (default: 256).",
     )
     parser.add_argument(
         "--query",
