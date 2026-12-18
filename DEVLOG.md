@@ -285,3 +285,16 @@ I initially thought that we should use a graphical neural network or have some f
 
 Now as part of the scraping, we are building a linked connection based on the pages. Now comes the ultimate scary part, injecting the 1-hop link expansion into the embeddings and seeing if it's actually going to know if the connections are linked up. I'm going to clarify this a little bit more because ultimately relying on a model to encode embeddings is kind of scary because it's not deterministic and you ultimately operate it like a black box. So I'll see if there's a way for some level of traceability/explainability so I can ensure that a linked structure is gonna help.
 
+---
+# Day 16
+
+I'll stick to using less words for today since I'm feeling lazy:
+- Non-determinism of responses, despite having a seeded embedding and language model (???)
+- Ambiguity of two chunks both suffixed with " - Crafting"
+- Upgrading mistaken for Obtaining
+- Essence craft relating to craft instead of upgrade
+
+Possible solutions that I'll try:
+- Classify the `chunk_role` metadata deterministically with a section heading to clearly separate concerns
+- Add some hard logic in the query section to clarify the concern involved in the prompt
+

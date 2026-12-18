@@ -525,6 +525,48 @@ def _format_context_prefix(title: str, h_meta: dict[str, str]) -> str:
     return f"Page: {title} | Section: {section_path}"
 
 
+def _classify_chunk_role(title: str, section: str, chunk_text: str) -> str:
+    """
+    Classify a chunk's semantic role so downstream retrieval can separate
+    recipes that produce an item from recipes that consume it or upgrade it.
+    """
+    sec_lower = section.lower()
+    title_lower = title.strip().lower()
+
+    if "essence" in sec_lower:
+        return "essence_upgrade"
+
+    if any(k in sec_lower for k in ("obtaining", "purchase", "rewards", "collection")):
+        return "obtaining_other"
+
+    if "crafting" in sec_lower:
+        body_lower = chunk_text.lower()
+        if "used to craft" in body_lower or "used in crafting" in body_lower:
+            return "used_in_recipe"
+
+        non_header_lines = [
+            ln.strip()
+            for ln in chunk_text.splitlines()
+            if ln.strip() and not ln.strip().startswith(("#", "Page:"))
+        ]
+        for line in non_header_lines[:3]:
+            clean = line.strip("|*• ").strip().lower()
+            if (
+                clean
+                and clean != title_lower
+                and title_lower in clean
+                and any(w in clean for w in ("florid", "extractor", "refined", "upgraded", "max"))
+            ):
+                return "used_in_recipe"
+
+        return "obtaining_craft"
+
+    if any(k in sec_lower for k in ("usage", "stats", "ability", "abilities")):
+        return "stats_or_usage"
+
+    return "overview"
+
+
 def chunk_page(
     page_data: dict,
     chunk_size: int = CHUNK_SIZE,
@@ -752,6 +794,7 @@ def chunk_page(
             "revid": revid,
             "url": url,
             "section": deepest_section,
+            "chunk_role": _classify_chunk_role(title, deepest_section, chunk_text),
             "h1": h_meta["h1"],
             "h2": h_meta["h2"],
             "h3": h_meta["h3"],

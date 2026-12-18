@@ -55,6 +55,12 @@ _CRAFTING_QUERY_RE = re.compile(
     re.IGNORECASE,
 )
 
+_UPGRADE_INTENT_RE = re.compile(
+    r"\b(?:essence|star|stars|dungeonise|dungeonize|convert|conversion|upgrade|used\s+to\s+craft|used\s+for)\b",
+    re.IGNORECASE,
+)
+
+
 SYSTEM_PROMPT = """You are a friendly, accurate in-game Hypixel SkyBlock Wiki assistant.
 Answer the player's question using ONLY facts explicitly present in the provided Wiki Context.
 
@@ -90,27 +96,31 @@ def _filter_conflicting_sections(
     query: str,
 ) -> list[tuple[Document, float]]:
     """
-    When the player asks about obtaining/crafting/materials (and not stats), drop
-    distractor `Stats` table chunks if an `Obtaining` or `Crafting` chunk is present.
+    Filter out distractor roles (`essence_upgrade`, `used_in_recipe`, and
+    `stats_or_usage`) when the player asks how to obtain or craft an item,
+    unless the query explicitly asks about upgrades or stats.
     """
     asks_obtaining = bool(_OBTAINING_INTENT_RE.search(query))
     asks_stats = bool(_STATS_INTENT_RE.search(query))
+    asks_upgrade = bool(_UPGRADE_INTENT_RE.search(query))
+
     if not asks_obtaining or asks_stats:
         return hits
 
-    has_obtaining_doc = any(
-        any(k in str(doc.metadata.get("section", "")).lower() for k in ("obtaining", "crafting", "purchase", "rewards"))
-        for doc, _ in hits
-    )
-    if not has_obtaining_doc:
-        return hits
+    filtered: list[tuple[Document, float]] = []
+    for doc, score in hits:
+        role = str(doc.metadata.get("chunk_role", "")).lower()
+        sec = str(doc.metadata.get("section", "")).lower()
 
-    filtered = [
-        (doc, score)
-        for doc, score in hits
-        if "stats" not in str(doc.metadata.get("section", "")).lower()
-    ]
+        if not asks_upgrade and (role in ("essence_upgrade", "used_in_recipe") or "essence" in sec):
+            continue
+        if role == "stats_or_usage" or "stats" in sec:
+            continue
+
+        filtered.append((doc, score))
+
     return filtered or hits
+
 
 
 def _narrow_markdown_table_to_tier(text: str, query: str) -> str:

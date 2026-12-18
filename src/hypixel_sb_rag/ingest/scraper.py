@@ -545,7 +545,7 @@ def parse_raw_html(raw_page, min_content_chars=150):
     page_url = f"https://hypixelskyblock.minecraft.wiki/wiki/{encoded_title}"
 
     try:
-        soup = BeautifulSoup(raw_html, "html.parser")
+        soup = BeautifulSoup(raw_html, "lxml")
 
         initial_text_lower = " ".join(soup.get_text(" ").split()).lower()
         if "candidate for deletion" in initial_text_lower or "ui is missing" in initial_text_lower:
