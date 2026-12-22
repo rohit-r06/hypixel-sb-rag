@@ -55,6 +55,20 @@ _WORKER_MD_SPLITTER: MarkdownHeaderTextSplitter | None = None
 _WORKER_RECURSIVE_SPLITTER: RecursiveCharacterTextSplitter | None = None
 
 
+_JUNK_META_TITLES = {"hypixel skyblock wiki", "minecraft wiki"}
+_JUNK_META_PREFIXES = (
+    "hypixel skyblock wiki:",
+    "hypixel skyblock wiki/",
+    "minecraft wiki:",
+)
+
+
+def _is_meta_wiki_title(title: str) -> bool:
+    lower = title.strip().lower()
+    return lower in _JUNK_META_TITLES or lower.startswith(_JUNK_META_PREFIXES)
+
+
+
 def _create_splitters(
     chunk_size: int,
     chunk_overlap: int,
@@ -101,7 +115,6 @@ def _chunk_raw_page(
     return page_data, docs, page_tables
 
 
-# === SQLITE KV TABLE STORE ===
 def init_table_store(db_path: str = DB_PATH) -> None:
     with sqlite3.connect(db_path) as conn:
         conn.execute("""
@@ -111,23 +124,39 @@ def init_table_store(db_path: str = DB_PATH) -> None:
                 revid INTEGER NOT NULL,
                 title TEXT NOT NULL,
                 section TEXT NOT NULL,
+                section_path TEXT NOT NULL DEFAULT '',
+                chunk_role TEXT NOT NULL DEFAULT '',
+                table_kind TEXT NOT NULL DEFAULT '',
+                table_caption TEXT NOT NULL DEFAULT '',
+                table_columns TEXT NOT NULL DEFAULT '',
+                row_keys TEXT NOT NULL DEFAULT '',
+                row_count INTEGER NOT NULL DEFAULT 0,
                 table_markdown TEXT NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        existing_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(table_store)").fetchall()
+        }
+        migrations = [
+            ("section_path", "TEXT NOT NULL DEFAULT ''"),
+            ("chunk_role", "TEXT NOT NULL DEFAULT ''"),
+            ("table_kind", "TEXT NOT NULL DEFAULT ''"),
+            ("table_caption", "TEXT NOT NULL DEFAULT ''"),
+            ("table_columns", "TEXT NOT NULL DEFAULT ''"),
+            ("row_keys", "TEXT NOT NULL DEFAULT ''"),
+            ("row_count", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+        for col_name, col_def in migrations:
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE table_store ADD COLUMN {col_name} {col_def}")
+
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_table_store_page_id ON table_store (page_id)
         """)
-
-
-def clear_page_tables(page_ids: list[int], db_path: str = DB_PATH) -> None:
-    if not page_ids:
-        return
-    init_table_store(db_path)
-    unique_ids = sorted({int(pid) for pid in page_ids})
-    placeholders = ", ".join("?" for _ in unique_ids)
-    with sqlite3.connect(db_path) as conn:
-        conn.execute(f"DELETE FROM table_store WHERE page_id IN ({placeholders})", unique_ids)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_table_store_table_kind ON table_store (table_kind)
+        """)
 
 
 def save_table_kv_store(
@@ -144,14 +173,51 @@ def save_table_kv_store(
     if not table_records:
         return
 
+    normalised_rows = [
+        {
+            "table_id": r["table_id"],
+            "page_id": r["page_id"],
+            "revid": r["revid"],
+            "title": r["title"],
+            "section": r["section"],
+            "section_path": r.get("section_path", ""),
+            "chunk_role": r.get("chunk_role", ""),
+            "table_kind": r.get("table_kind", ""),
+            "table_caption": r.get("table_caption", ""),
+            "table_columns": r.get("table_columns", ""),
+            "row_keys": r.get("row_keys", ""),
+            "row_count": int(r.get("row_count", 0)),
+            "table_markdown": r["table_markdown"],
+        }
+        for r in table_records
+    ]
+
     with sqlite3.connect(db_path) as conn:
         conn.executemany(
             """
-            INSERT INTO table_store (table_id, page_id, revid, title, section, table_markdown, created_at)
-            VALUES (:table_id, :page_id, :revid, :title, :section, :table_markdown, CURRENT_TIMESTAMP)
+            INSERT INTO table_store (
+                table_id, page_id, revid, title, section,
+                section_path, chunk_role, table_kind, table_caption,
+                table_columns, row_keys, row_count, table_markdown, created_at
+            )
+            VALUES (
+                :table_id, :page_id, :revid, :title, :section,
+                :section_path, :chunk_role, :table_kind, :table_caption,
+                :table_columns, :row_keys, :row_count, :table_markdown, CURRENT_TIMESTAMP
+            )
             """,
-            table_records,
+            normalised_rows,
         )
+
+
+def clear_page_tables(page_ids: list[int], db_path: str = DB_PATH) -> None:
+    if not page_ids:
+        return
+    init_table_store(db_path)
+    unique_ids = sorted({int(pid) for pid in page_ids})
+    placeholders = ", ".join("?" for _ in unique_ids)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(f"DELETE FROM table_store WHERE page_id IN ({placeholders})", unique_ids)
 
 
 def resolve_table_chunks(
@@ -223,12 +289,6 @@ def _split_leading_headers(text: str) -> tuple[str, str]:
         body_lines.append(line)
 
     return "\n".join(header_lines), "\n".join(body_lines).strip()
-
-
-def _is_table_banner_row(row: str) -> bool:
-    """Return True if a Markdown table row has content only in its first column."""
-    cells = [c.strip() for c in row.strip().strip("|").split("|")]
-    return len(cells) > 1 and bool(cells[0]) and all(c == "" for c in cells[1:])
 
 
 def _merge_infobox_sections(header_docs: list[Document], max_chars: int) -> list[Document]:
@@ -470,131 +530,112 @@ def _list_to_markdown_table(list_text: str, column_title: str = "Items") -> str:
     return "\n".join(md_lines)
 
 
-def _build_table_semantic_key(
-    table_text: str,
-    header_prefix: str,
-    max_chars: int = 950,
-) -> str:
-    """
-    Build a dense, MiniLM-sized semantic summary of an oversized Markdown table
-    (headings, caption, column names, row count, and boundary rows) for vector indexing.
-    """
-    card_summary = ""
-    target_table = table_text.strip()
+_UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)\|")
+_DATA_CELL_RE = re.compile(
+    r"(?:\b\d+-star\b|^[+\-]?\d[\d,.]*(?:\s*(?:coins?|%|x|s|m|k))?$|\b\d[\d,.]*x\s+\w|\b\d[\d,.]*\s*(?:coins?|%)\b)",
+    re.IGNORECASE,
+)
 
-    sub_tables = [t.strip() for t in target_table.split("\n\n") if t.strip()]
-    if (
-        len(sub_tables) == 2
-        and _count_table_cols(sub_tables[0].splitlines()[0]) == 1
-        and _count_table_cols(sub_tables[1].splitlines()[0]) > 1
-    ):
-        card_rows = [
-            r.strip().strip("|").strip()
-            for r in sub_tables[0].splitlines()
-            if r.strip() and not _TABLE_SEP_RE.match(r.strip())
-        ]
-        if card_rows:
-            card_summary = re.sub(r"\s*<br>\s*", "; ", " | ".join(card_rows))
-        target_table = sub_tables[1]
 
-    rows = [r.strip() for r in target_table.splitlines() if r.strip()]
-    if not rows:
-        return header_prefix[:max_chars]
+def _split_table_cells(row: str) -> list[str]:
+    inner = row.strip()
+    if inner.startswith("|"):
+        inner = inner[1:]
+    if inner.endswith("|") and not inner.endswith("\\|"):
+        inner = inner[:-1]
+    return [c.replace("\\|", "|").strip() for c in _UNESCAPED_PIPE_RE.split(inner)]
 
-    has_separator = len(rows) > 1 and bool(_TABLE_SEP_RE.match(rows[1]))
-    header_end = 2 if has_separator else 1
-    if (
-        has_separator
-        and len(rows) > 3
-        and _is_table_banner_row(rows[0])
-        and not _is_table_banner_row(rows[2])
-    ):
-        header_end = 3
 
-    header_rows = rows[:header_end]
-    data_rows = [
-        r for r in rows[header_end:]
-        if not _TABLE_SEP_RE.match(r)
-    ]
+def _is_table_banner_row(row: str) -> bool:
+    """Return True if a Markdown table row has content only in its first column."""
+    cells = _split_table_cells(row)
+    return len(cells) > 1 and bool(cells[0]) and all(c == "" for c in cells[1:])
 
-    banner_title = ""
-    col_header_row = header_rows[0]
-    if len(header_rows) >= 3 and _is_table_banner_row(header_rows[0]):
-        banner_cells = [c.strip() for c in header_rows[0].strip().strip("|").split("|") if c.strip()]
-        banner_title = banner_cells[0] if banner_cells else ""
-        col_header_row = header_rows[2]
 
-    col_names = [
-        re.sub(r"\s*<br>\s*", " / ", c.strip())
-        for c in col_header_row.strip().strip("|").split("|")
+def _looks_like_data_row(row: str) -> bool:
+    """Return True if a row contains numeric/star/cost values rather than column labels."""
+    non_empty = [
+        re.sub(r"\s*<br>\s*", " ", c).strip()
+        for c in _split_table_cells(row)
         if c.strip()
     ]
+    if not non_empty:
+        return False
+    data_hits = sum(1 for c in non_empty if _DATA_CELL_RE.search(c))
+    return data_hits >= 1 and (data_hits / len(non_empty)) >= 0.5
 
+
+def _strip_title_prefix(title: str, heading: str) -> str:
+    h_clean = heading.strip()
+    if not h_clean:
+        return ""
+    prefix = f"{title.strip()} - "
+    if h_clean.lower().startswith(prefix.lower()):
+        return h_clean[len(prefix):].strip()
+    return h_clean
+
+
+def _build_section_path(title: str, h_meta: dict[str, str]) -> str:
     parts: list[str] = []
-    if header_prefix:
-        parts.append(header_prefix.strip())
-    if card_summary:
-        parts.append(card_summary)
-
-    table_label = f"Table: {banner_title}" if banner_title else "Table"
-    parts.append(f"{table_label} ({len(data_rows)} rows)")
-
-    if col_names:
-        parts.append("Columns: " + " | ".join(col_names))
-
-    sample_indices: list[int] = []
-    if data_rows:
-        sample_indices.append(0)
-        if len(data_rows) > 2:
-            sample_indices.append(len(data_rows) // 2)
-        if len(data_rows) > 1:
-            sample_indices.append(len(data_rows) - 1)
-
-    sample_lines: list[str] = []
-    for s_idx in sample_indices:
-        clean_row = re.sub(r"\s*<br>\s*", "; ", data_rows[s_idx])
-        if len(clean_row) > 220:
-            clean_row = clean_row[:217].rstrip() + "..."
-        sample_lines.append(f"Row {s_idx + 1}: {clean_row}")
-
-    base_key = "\n".join(parts)
-    for s_line in sample_lines:
-        candidate = f"{base_key}\n{s_line}"
-        if len(candidate) <= max_chars:
-            base_key = candidate
-        else:
-            break
-
-    if len(base_key) > max_chars:
-        base_key = base_key[: max_chars - 3].rstrip() + "..."
-
-    return base_key
+    for key in ("h2", "h3", "h4"):
+        part = _strip_title_prefix(title, h_meta.get(key, ""))
+        if part and (not parts or part.lower() != parts[-1].lower()):
+            parts.append(part)
+    if parts:
+        return " > ".join(parts)
+    h1_part = _strip_title_prefix(title, h_meta.get("h1", ""))
+    return h1_part or "Overview"
 
 
 def _format_context_prefix(title: str, h_meta: dict[str, str]) -> str:
-    section_path = " > ".join(
-        part for part in (h_meta.get("h2", ""), h_meta.get("h3", ""), h_meta.get("h4", "")) if part
-    ) or h_meta.get("h1", "") or "Overview"
-    return f"Page: {title} | Section: {section_path}"
+    return f"Page: {title} | Section: {_build_section_path(title, h_meta)}"
 
 
-def _classify_chunk_role(title: str, section: str, chunk_text: str) -> str:
+def _classify_chunk_role(title: str, section_path: str, chunk_text: str) -> str:
     """
-    Classify a chunk's semantic role so downstream retrieval can separate
-    recipes that produce an item from recipes that consume it or upgrade it.
+    Classify a chunk's semantic role from its stripped heading path and body text
+    so downstream retrieval separates obtaining recipes from usage/upgrade recipes.
     """
-    sec_lower = section.lower()
+    path_lower = section_path.lower()
     title_lower = title.strip().lower()
+    body_lower = chunk_text.lower()
 
-    if "essence" in sec_lower:
-        return "essence_upgrade"
+    # 1. Essence / Dungeon star upgrades (guarded against pages titled "... Essence")
+    if (
+        re.search(r"\bessence\b", path_lower)
+        or any(k in path_lower for k in ("star upgrad", "dungeoniz", "dungeonis", "master star"))
+        or ("1-star" in body_lower and "essence" in body_lower and "5-star" in body_lower)
+    ):
+        if not (
+            "obtaining" in path_lower
+            and "1-star" not in body_lower
+            and "crafting" not in path_lower
+            and "upgrad" not in path_lower
+        ):
+            return "essence_upgrade"
 
-    if any(k in sec_lower for k in ("obtaining", "purchase", "rewards", "collection")):
-        return "obtaining_other"
+    # 2. Recipes/upgrades consuming the target item as an ingredient
+    is_under_usage = any(k in path_lower for k in ("usage", "used in", "used for", "upgrades into"))
+    is_under_obtaining = "obtaining" in path_lower
+    has_recipe_term = (
+        any(k in path_lower for k in ("crafting", "recipe", "ingredient", "forging", "upgrad"))
+        or bool(re.search(r"\bforge\b", path_lower))
+    )
 
-    if "crafting" in sec_lower:
-        body_lower = chunk_text.lower()
-        if "used to craft" in body_lower or "used in crafting" in body_lower:
+    if is_under_usage and has_recipe_term:
+        return "used_in_recipe"
+
+    if has_recipe_term and not is_under_obtaining:
+        if any(
+            phrase in body_lower
+            for phrase in (
+                "used to craft",
+                "used in crafting",
+                "can be used to craft",
+                "used to forge",
+                "used to upgrade",
+            )
+        ):
             return "used_in_recipe"
 
         non_header_lines = [
@@ -612,12 +653,271 @@ def _classify_chunk_role(title: str, section: str, chunk_text: str) -> str:
             ):
                 return "used_in_recipe"
 
+    # 3. Recipes that produce the target item
+    if any(k in path_lower for k in ("crafting", "recipe", "forging")) or re.search(r"\bforge\b", path_lower):
         return "obtaining_craft"
 
-    if any(k in sec_lower for k in ("usage", "stats", "ability", "abilities")):
+    # 4. Non-crafting acquisition methods
+    if any(
+        k in path_lower
+        for k in (
+            "obtaining", "purchase", "purchasing", "reward",
+            "collection", "drop", "shop", "auction", "museum",
+        )
+    ):
+        return "obtaining_other"
+
+    # 5. Usage, stats, abilities
+    if any(
+        k in path_lower
+        for k in ("usage", "stats", "ability", "abilities", "perk", "mechanic", "scaling")
+    ):
         return "stats_or_usage"
 
     return "overview"
+
+
+def _classify_table_kind(
+    chunk_role: str,
+    section_path: str,
+    caption: str,
+    col_names: list[str],
+    row_keys: list[str],
+    is_converted_list: bool = False,
+) -> str:
+    if is_converted_list:
+        return "list_converted"
+
+    path_lower = section_path.lower()
+    cap_lower = caption.lower()
+    cols_lower = " ".join(col_names).lower()
+    rows_lower = " ".join(row_keys).lower()
+    header_blob = f"{path_lower} {cap_lower} {cols_lower}"
+
+    if chunk_role == "essence_upgrade" or (
+        ("essence" in header_blob or "1-star" in rows_lower)
+        and ("star" in header_blob or "1-star" in rows_lower or "essence" in cols_lower)
+    ):
+        return "essence_upgrade"
+
+    if chunk_role == "used_in_recipe" or any(
+        k in header_blob for k in ("used to craft", "used in crafting", "upgrades into")
+    ):
+        return "used_in_recipe"
+
+    if (
+        any(k in cols_lower for k in ("action time", "cooldown", "time between actions"))
+        or (
+            "tier" in cols_lower
+            and any(k in cols_lower for k in ("storage", "output", "material", "cumulative", "cost", "ingredient"))
+        )
+        or ("minion" in path_lower and "tier" in rows_lower)
+    ):
+        return "minion_tiers"
+
+    if chunk_role == "obtaining_craft" or any(
+        k in header_blob for k in ("recipe", "ingredients", "crafting materials", "forge recipe")
+    ):
+        return "crafting_recipe"
+
+    if any(
+        k in header_blob
+        for k in ("drop chance", "drop rate", "loot", "drops", "chest", "rng", "collection", "milestone")
+    ):
+        return "drops_loot"
+
+    if any(
+        k in header_blob
+        for k in ("shop", "price", "npc", "purchase", "purchasing", "auction", "buy cost")
+    ):
+        return "pricing_shop"
+
+    if chunk_role == "stats_or_usage" or any(
+        k in cols_lower
+        for k in ("level", "rarity", "health", "defense", "strength", "damage", "crit", "stat")
+    ):
+        return "stats_scaling"
+
+    return "general"
+
+
+def _extract_table_metadata(
+    table_text: str,
+    block_caption: str,
+    section_path: str,
+    chunk_role: str,
+    is_converted_list: bool = False,
+) -> dict[str, str | int]:
+    """
+    Parse structural metadata from a Markdown table (handling optional 1-column
+    summary cards and banner rows directly above data rows).
+    """
+    card_summary = ""
+    target_table = table_text.strip()
+
+    sub_tables = [t.strip() for t in target_table.split("\n\n") if t.strip()]
+    if (
+        len(sub_tables) == 2
+        and _count_table_cols(sub_tables[0].splitlines()[0]) == 1
+        and _count_table_cols(sub_tables[1].splitlines()[0]) > 1
+    ):
+        card_rows = [
+            " | ".join(c for c in _split_table_cells(r) if c)
+            for r in sub_tables[0].splitlines()
+            if r.strip() and not _TABLE_SEP_RE.match(r.strip())
+        ]
+        if card_rows:
+            card_summary = re.sub(r"\s*<br>\s*", "; ", " | ".join(card_rows))
+        target_table = sub_tables[1]
+
+    rows = [r.strip() for r in target_table.splitlines() if r.strip()]
+    if not rows:
+        fallback_cap = re.sub(r"\s+", " ", block_caption).strip()[:150]
+        return {
+            "caption": fallback_cap,
+            "columns": "",
+            "row_keys": "",
+            "row_count": 0,
+            "card_summary": card_summary,
+            "table_kind": "list_converted" if is_converted_list else "general",
+            "sample_rows": "",
+        }
+
+    has_separator = len(rows) > 1 and bool(_TABLE_SEP_RE.match(rows[1]))
+    header_end = 2 if has_separator else 1
+    if (
+        has_separator
+        and len(rows) > 3
+        and _is_table_banner_row(rows[0])
+        and not _is_table_banner_row(rows[2])
+        and not _looks_like_data_row(rows[2])
+    ):
+        header_end = 3
+
+    header_rows = rows[:header_end]
+    data_rows = [r for r in rows[header_end:] if not _TABLE_SEP_RE.match(r)]
+
+    banner_title = ""
+    col_header_row = header_rows[0]
+    if _is_table_banner_row(header_rows[0]):
+        banner_cells = [c for c in _split_table_cells(header_rows[0]) if c]
+        banner_title = re.sub(r"\s*<br>\s*", " / ", banner_cells[0]).strip() if banner_cells else ""
+        if len(header_rows) >= 3:
+            col_header_row = header_rows[2]
+        else:
+            col_header_row = ""
+
+    col_names = (
+        [
+            re.sub(r"\s*<br>\s*", " / ", c).strip()
+            for c in _split_table_cells(col_header_row)
+            if c.strip()
+        ]
+        if col_header_row
+        else []
+    )
+
+    clean_caption = banner_title or re.sub(r"\s+", " ", block_caption.splitlines()[-1].rstrip(":")).strip() if (banner_title or block_caption.strip()) else ""
+
+    row_keys: list[str] = []
+    if not is_converted_list:
+        seen_keys: set[str] = set()
+        for r in data_rows:
+            first_non_empty = next((c for c in _split_table_cells(r) if c.strip()), "")
+            key_label = re.sub(r"\s*<br>\s*", " ", first_non_empty).strip()
+            if key_label and len(key_label) <= 40:
+                norm = key_label.lower()
+                if norm not in seen_keys:
+                    seen_keys.add(norm)
+                    row_keys.append(key_label)
+
+    table_kind = _classify_table_kind(
+        chunk_role=chunk_role,
+        section_path=section_path,
+        caption=clean_caption,
+        col_names=col_names,
+        row_keys=row_keys,
+        is_converted_list=is_converted_list,
+    )
+
+    sample_indices: list[int] = []
+    if data_rows:
+        sample_indices.append(0)
+        if len(data_rows) > 2:
+            sample_indices.append(len(data_rows) // 2)
+        if len(data_rows) > 1:
+            sample_indices.append(len(data_rows) - 1)
+
+    sample_lines: list[str] = []
+    for s_idx in sample_indices:
+        clean_row = re.sub(r"\s*<br>\s*", "; ", data_rows[s_idx])
+        if len(clean_row) > 220:
+            clean_row = clean_row[:217].rstrip() + "..."
+        sample_lines.append(f"Row {s_idx + 1}: {clean_row}")
+
+    joined_keys = ", ".join(row_keys)
+    if len(joined_keys) > 300:
+        joined_keys = joined_keys[:297].rstrip(", ") + "..."
+
+    joined_cols = " | ".join(col_names)
+    if len(joined_cols) > 300:
+        joined_cols = joined_cols[:297].rstrip(" |") + "..."
+
+    return {
+        "caption": clean_caption[:150],
+        "columns": joined_cols,
+        "row_keys": joined_keys,
+        "row_count": len(data_rows),
+        "card_summary": card_summary,
+        "table_kind": table_kind,
+        "sample_rows": "\n".join(sample_lines),
+    }
+
+
+def _build_table_semantic_key(
+    table_text: str,
+    header_prefix: str,
+    table_meta: dict[str, str | int] | None = None,
+    max_chars: int = 950,
+) -> str:
+    """
+    Build a dense, MiniLM-sized semantic summary of an oversized Markdown table
+    (headings, kind, caption, columns, row keys, and boundary rows) for vector indexing.
+    """
+    meta = table_meta or _extract_table_metadata(
+        table_text=table_text,
+        block_caption="",
+        section_path="",
+        chunk_role="overview",
+    )
+
+    parts: list[str] = []
+    if header_prefix:
+        parts.append(header_prefix.strip())
+    if meta["card_summary"]:
+        parts.append(str(meta["card_summary"]))
+
+    kind_label = f" [{meta['table_kind']}]" if meta["table_kind"] else ""
+    table_label = f"Table{kind_label}: {meta['caption']}" if meta["caption"] else f"Table{kind_label}"
+    parts.append(f"{table_label} ({meta['row_count']} rows)")
+
+    if meta["columns"]:
+        parts.append(f"Columns: {meta['columns']}")
+    if meta["row_keys"]:
+        parts.append(f"Row Keys: {meta['row_keys']}")
+
+    base_key = "\n".join(parts)
+    for s_line in str(meta["sample_rows"]).splitlines():
+        candidate = f"{base_key}\n{s_line}"
+        if len(candidate) <= max_chars:
+            base_key = candidate
+        else:
+            break
+
+    if len(base_key) > max_chars:
+        base_key = base_key[: max(0, max_chars - 3)].rstrip() + "..."
+
+    return base_key
 
 
 def chunk_page(
@@ -662,8 +962,8 @@ def chunk_page(
         recursive_splitter = recursive_splitter or default_recursive_splitter
 
     header_docs = _merge_infobox_sections(md_splitter.split_text(content), max_chars=chunk_size)
-    # Tuple: (chunk_text, h_meta, is_table, table_id)
-    raw_chunks: list[tuple[str, dict[str, str], bool, str]] = []
+    # Tuple: (chunk_text, h_meta, is_table, table_id, table_meta, chunk_role)
+    raw_chunks: list[tuple[str, dict[str, str], bool, str, dict[str, str | int] | None, str]] = []
     table_counter = 0
 
     for h_doc in header_docs:
@@ -682,10 +982,13 @@ def chunk_page(
         if not section_text.startswith("#") and title.lower() not in section_text[:100].lower():
             section_text = f"# {title}\n\n{section_text}"
 
+        section_path = _build_section_path(title, h_meta)
         section_header, body_without_header = _split_leading_headers(section_text)
         if not body_without_header:
-            raw_chunks.append((section_text, h_meta, False, ""))
+            role = _classify_chunk_role(title, section_path, section_text)
+            raw_chunks.append((section_text, h_meta, False, "", None, role))
             continue
+
 
         blocks = _split_blocks(body_without_header)
         header_overhead = len(context_prefix) + len(section_header) + 4
@@ -764,6 +1067,7 @@ def chunk_page(
                 or f"{title} - Overview"
             )
             effective_budget = max(250, chunk_size - len(context_prefix) - 1)
+            is_converted_list = False
 
             if block_type == "list":
                 full_list = (
@@ -772,12 +1076,14 @@ def chunk_page(
                     else block_text
                 )
                 if len(full_list) <= effective_budget:
-                    raw_chunks.append((full_list, h_meta, False, ""))
+                    role = _classify_chunk_role(title, section_path, full_list)
+                    raw_chunks.append((full_list, h_meta, False, "", None, role))
                     continue
 
                 col_title = block_caption.splitlines()[-1].rstrip(":") if block_caption else deepest_sec
                 block_text = _list_to_markdown_table(block_text, column_title=col_title)
                 block_type = "table"
+                is_converted_list = True
 
             if block_type == "table":
                 full_table = (
@@ -785,8 +1091,16 @@ def chunk_page(
                     if effective_header
                     else block_text
                 )
+                role = _classify_chunk_role(title, section_path, full_table)
+                table_meta = _extract_table_metadata(
+                    table_text=block_text,
+                    block_caption=block_caption,
+                    section_path=section_path,
+                    chunk_role=role,
+                    is_converted_list=is_converted_list,
+                )
                 if len(full_table) <= effective_budget:
-                    raw_chunks.append((full_table, h_meta, False, ""))
+                    raw_chunks.append((full_table, h_meta, False, "", table_meta, role))
                 else:
                     table_counter += 1
                     table_id = f"{page_id}_{revid}_t{table_counter}"
@@ -798,15 +1112,25 @@ def chunk_page(
                                 "revid": revid,
                                 "title": title,
                                 "section": deepest_sec,
+                                "section_path": section_path,
+                                "chunk_role": role,
+                                "table_kind": str(table_meta["table_kind"]),
+                                "table_caption": str(table_meta["caption"]),
+                                "table_columns": str(table_meta["columns"]),
+                                "row_keys": str(table_meta["row_keys"]),
+                                "row_count": int(table_meta["row_count"]),
                                 "table_markdown": f"{context_prefix}\n{full_table}",
                             }
                         )
+                    # Guarantee semantic key stays strictly shorter than full_table_md
+                    key_budget = min(effective_budget, max(180, len(full_table) - 1))
                     semantic_key = _build_table_semantic_key(
                         table_text=block_text,
                         header_prefix=effective_header,
-                        max_chars=effective_budget,
+                        table_meta=table_meta,
+                        max_chars=key_budget,
                     )
-                    raw_chunks.append((semantic_key, h_meta, True, table_id))
+                    raw_chunks.append((semantic_key, h_meta, True, table_id, table_meta, role))
             else:
                 full_prose = (
                     f"{effective_header}\n\n{block_text}".strip()
@@ -814,7 +1138,8 @@ def chunk_page(
                     else block_text
                 )
                 if len(full_prose) <= effective_budget:
-                    raw_chunks.append((full_prose, h_meta, False, ""))
+                    role = _classify_chunk_role(title, section_path, full_prose)
+                    raw_chunks.append((full_prose, h_meta, False, "", None, role))
                     continue
 
                 prose_slices = recursive_splitter.split_text(block_text)
@@ -824,12 +1149,14 @@ def chunk_page(
                         continue
                     if effective_header and not cleaned_slice.startswith("#"):
                         cleaned_slice = f"{effective_header}\n{cleaned_slice}"
-                    raw_chunks.append((cleaned_slice, h_meta, False, ""))
+                    role = _classify_chunk_role(title, section_path, cleaned_slice)
+                    raw_chunks.append((cleaned_slice, h_meta, False, "", None, role))
+
 
     total_chunks = len(raw_chunks)
     documents: list[Document] = []
 
-    for idx, (chunk_text, h_meta, is_table, table_id) in enumerate(raw_chunks):
+    for idx, (chunk_text, h_meta, is_table, table_id, table_meta, chunk_role) in enumerate(raw_chunks):
         deepest_section = (
             h_meta["h4"]
             or h_meta["h3"]
@@ -837,6 +1164,7 @@ def chunk_page(
             or h_meta["h1"]
             or f"{title} - Overview"
         )
+        section_path = _build_section_path(title, h_meta)
         context_prefix = _format_context_prefix(title, h_meta)
         contextual_text = f"{context_prefix}\n{chunk_text}"
         metadata = {
@@ -846,13 +1174,20 @@ def chunk_page(
             "revid": revid,
             "url": url,
             "section": deepest_section,
-            "chunk_role": _classify_chunk_role(title, deepest_section, chunk_text),
+            "section_path": section_path,
+            "chunk_role": chunk_role,
             "h1": h_meta["h1"],
             "h2": h_meta["h2"],
             "h3": h_meta["h3"],
             "h4": h_meta["h4"],
             "is_table": is_table,
             "table_id": table_id,
+            "has_table": table_meta is not None,
+            "table_kind": str(table_meta["table_kind"]) if table_meta else "",
+            "table_caption": str(table_meta["caption"]) if table_meta else "",
+            "table_columns": str(table_meta["columns"]) if table_meta else "",
+            "table_row_keys": str(table_meta["row_keys"]) if table_meta else "",
+            "table_rows": int(table_meta["row_count"]) if table_meta else 0,
             "chunk_index": idx,
             "total_chunks": total_chunks,
         }
@@ -1104,8 +1439,9 @@ def get_batch_chunks(
 
         def valid_pages():
             for row in page_cursor:
-                if not should_ignore_title(row["title"]):
+                if not should_ignore_title(row["title"]) and not _is_meta_wiki_title(row["title"]):
                     yield dict(row)
+
 
         if seed is None:
             raw_pages = valid_pages()

@@ -40,6 +40,7 @@ _STOPWORDS = {
     "a", "an", "and", "are", "can", "do", "does", "for", "from", "get",
     "how", "i", "in", "is", "it", "me", "of", "on", "obtain", "or",
     "the", "to", "what", "when", "where", "which", "with", "you", "your",
+    "hypixel", "skyblock", "minecraft", "wiki"
 }
 
 
@@ -494,9 +495,11 @@ def _ensure_top_page_obtaining(
     if not top_title:
         return ranked_cids[:k]
 
+    _OBTAINING_SEC_TERMS = ("obtaining", "dark auction", "drop", "floor", "purchas", "shop", "milestone")
+
     has_top_obtaining = any(
         str(doc_map[cid].metadata.get("title", "")).lower() == top_title.lower()
-        and "obtaining" in str(doc_map[cid].metadata.get("section", "")).lower()
+        and any(t in str(doc_map[cid].metadata.get("section", "")).lower() for t in _OBTAINING_SEC_TERMS)
         for cid in ranked_cids[:k]
     )
     if has_top_obtaining:
@@ -510,10 +513,11 @@ def _ensure_top_page_obtaining(
         page_rows.get("metadatas", []),
     ):
         sec = str((meta or {}).get("section", "")).lower()
-        if "obtaining" in sec:
+        if any(t in sec for t in _OBTAINING_SEC_TERMS):
             doc_map[cid] = Document(page_content=text, metadata=dict(meta or {}))
             dense_sim.setdefault(cid, 0.55)
             obtaining_cids.append(cid)
+
 
     if not obtaining_cids:
         return ranked_cids[:k]
@@ -597,28 +601,44 @@ def retrieve_top_k(
             fts_ranks[cid] = rank
             rrf_scores[cid] = rrf_scores.get(cid, 0.0) + (1.0 / (rrf_k + rank))
 
-    q_lower = query.lower()
+        q_lower = query.lower()
     q_padded = f" {re.sub(r'[^a-z0-9]+', ' ', q_lower).strip()} "
     asks_for_skin = "skin" in q_lower or "cosmetic" in q_lower
     asks_how_to_get = any(
         w in q_lower for w in ("get", "craft", "obtain", "recipe", "unlock", "drop", "buy", "make")
     )
+    asks_definition = bool(
+        re.match(r"^\s*(?:what\s+is|what\s+does|who\s+is|where\s+is)\b", q_lower)
+    )
 
     for cid, doc in doc_map.items():
         title_lower = str(doc.metadata.get("title", "")).lower()
         section_lower = str(doc.metadata.get("section", "")).lower()
-        title_padded = f" {re.sub(r'[^a-z0-9]+', ' ', title_lower).strip()} "
+        section_path_lower = str(doc.metadata.get("section_path", section_lower)).lower()
+        chunk_role = str(doc.metadata.get("chunk_role", "")).lower()
+        table_kind = str(doc.metadata.get("table_kind", "")).lower()
+        title_clean = re.sub(r"[^a-z0-9]+", " ", title_lower).strip()
+        title_padded = f" {title_clean} "
 
-        if len(title_padded.strip()) >= 3 and title_padded in q_padded:
-            rrf_scores[cid] += 0.025
+        # Longer exact title matches beat shorter prefixes (e.g. 'Pigman Sword' > 'Pigman')
+        if len(title_clean) >= 3 and title_padded in q_padded:
+            word_count = len(title_clean.split())
+            rrf_scores[cid] += 0.020 + 0.008 * word_count
 
-        if asks_how_to_get and any(
-            sec in section_lower for sec in ("obtaining", "crafting", "recipe", "purchasing", "rewards")
-        ):
-            rrf_scores[cid] += 0.008
+        if asks_definition and int(doc.metadata.get("chunk_index", 99)) == 0:
+            rrf_scores[cid] += 0.012
+
+        if asks_how_to_get:
+            if chunk_role in ("obtaining_craft", "obtaining_other") or any(
+                sec in section_path_lower for sec in ("obtaining", "crafting", "recipe", "purchasing", "rewards")
+            ):
+                rrf_scores[cid] += 0.010
+            if table_kind == "stats_scaling":
+                rrf_scores[cid] -= 0.008
 
         if not asks_for_skin and title_lower.endswith(" skin"):
             rrf_scores[cid] -= 0.015
+
 
     initial_ranked = sorted(rrf_scores.keys(), key=lambda c: rrf_scores[c], reverse=True)
     link_provenance: dict[str, str] = {}

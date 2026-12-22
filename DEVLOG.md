@@ -318,4 +318,11 @@ Issues:
 - Retrieval of junk titles that contain the words "Hypixel", "Skyblock", "Wiki" and "Minecraft"
 - Obtaining the wrong tabular information 
 - Heading path not passed correctly to chunk classifier
-- Scraper cannot tell apart 1 stars from 5 stars due to filling
+- Scraper cannot tell apart 1 stars from 5 stars due to Unicode symbols only differing by HTML colour tags
+
+---
+# Day 17
+
+Sticking to brevity again since motivation is dropping over the Christmas break but little work is better than no work:
+- Stars are converted to textual format (e.g. 1-star, 5-star, 12-star, etc.) for distinction
+
