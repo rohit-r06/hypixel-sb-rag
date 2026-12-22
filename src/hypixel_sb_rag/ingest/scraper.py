@@ -20,7 +20,7 @@ from urllib.parse import quote, unquote, urlencode
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, NavigableString, Tag
 from curl_cffi import requests
 
 from hypixel_sb_rag.config import DB_PATH, ERROR_LOG_PATH
@@ -531,6 +531,242 @@ def _strip_empty_markdown_headings(lines):
     return cleaned
 
 
+# Helper functions for disecting star information for Essence upgrades and Crimson Star upgrades
+_STAR_CHAR_SET = {"✪", "★", "☆"}
+_STAR_ONLY_RE = re.compile(r"^[\s✪★☆]+$")
+_INLINE_COLOUR_RE = re.compile(r"(?:^|;)\s*color\s*:\s*([^;]+)", re.IGNORECASE)
+_INLINE_OPACITY_RE = re.compile(r"(?:^|;)\s*opacity\s*:\s*([0-9]*\.?[0-9]+)", re.IGNORECASE)
+_HEX_COLOUR_RE = re.compile(r"^#([0-9a-f]{3}|[0-9a-f]{6})$", re.IGNORECASE)
+_RGB_COLOUR_RE = re.compile(
+    r"^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9]*\.?[0-9]+))?\s*\)$",
+    re.IGNORECASE,
+)
+
+_NAMED_STAR_COLOURS: dict[str, int | str] = {
+    "gold": 1,
+    "orange": 1,
+    "yellow": 1,
+    "magenta": 2,
+    "fuchsia": 2,
+    "purple": 2,
+    "violet": 2,
+    "aqua": 3,
+    "cyan": 3,
+    "teal": 3,
+    "red": "master",
+    "crimson": "master",
+    "gray": 0,
+    "grey": 0,
+    "darkgray": 0,
+    "darkgrey": 0,
+    "lightgray": 0,
+    "lightgrey": 0,
+    "silver": 0,
+    "dimgray": 0,
+    "dimgrey": 0,
+    "black": 0,
+    "white": 0,
+}
+
+_CLASS_STAR_COLOURS: dict[str, int | str] = {
+    "color-gold": 1,
+    "color-yellow": 1,
+    "star-gold": 1,
+    "star-filled": 1,
+    "star-active": 1,
+    "color-light_purple": 2,
+    "color-light-purple": 2,
+    "color-dark_purple": 2,
+    "color-dark-purple": 2,
+    "color-aqua": 3,
+    "color-dark_aqua": 3,
+    "color-dark-aqua": 3,
+    "color-red": "master",
+    "color-dark_red": "master",
+    "color-dark-red": "master",
+    "color-gray": 0,
+    "color-grey": 0,
+    "color-dark_gray": 0,
+    "color-dark-gray": 0,
+    "color-dark_grey": 0,
+    "color-dark-grey": 0,
+    "color-black": 0,
+    "color-white": 0,
+    "star-empty": 0,
+    "star-unfilled": 0,
+    "star-inactive": 0,
+}
+
+_STAR_BLOCK_BREAK_TAGS = {"br", "div", "p", "li", "tr", "td", "th", "hr"}
+
+
+def _classify_star_rgb(r: int, g: int, b: int, alpha: float = 1.0) -> int | str | None:
+    if alpha < 0.6:
+        return 0
+    if max(r, g, b) - min(r, g, b) < 40:
+        return 0
+    if r >= 150 and g >= 90 and b <= 110 and r > b + 60:
+        return 1
+    if r >= 140 and b >= 140 and g <= 130:
+        return 2
+    if g >= 140 and b >= 140 and r <= 130:
+        return 3
+    if r >= 140 and g <= 110 and b <= 110:
+        return "master"
+    return None
+
+
+def _classify_star_colour_value(raw_value: str) -> int | str | None:
+    val = raw_value.strip().lower().split("!")[0].strip()
+    if val in _NAMED_STAR_COLOURS:
+        return _NAMED_STAR_COLOURS[val]
+
+    hex_match = _HEX_COLOUR_RE.match(val)
+    if hex_match:
+        h = hex_match.group(1)
+        if len(h) == 3:
+            h = "".join(ch * 2 for ch in h)
+        r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+        return _classify_star_rgb(r, g, b)
+
+    rgb_match = _RGB_COLOUR_RE.match(val)
+    if rgb_match:
+        r, g, b = int(rgb_match.group(1)), int(rgb_match.group(2)), int(rgb_match.group(3))
+        alpha = float(rgb_match.group(4)) if rgb_match.group(4) is not None else 1.0
+        return _classify_star_rgb(r, g, b, alpha=alpha)
+
+    return None
+
+
+def _get_node_star_tier(node: NavigableString, cell: Tag) -> int | str | None:
+    colour_tier: int | str | None = None
+    curr = node.parent
+    while isinstance(curr, Tag):
+        style_attr = str(curr.get("style") or "")
+        if style_attr:
+            op_match = _INLINE_OPACITY_RE.search(style_attr)
+            if op_match:
+                try:
+                    if float(op_match.group(1)) < 0.6:
+                        return 0
+                except ValueError:
+                    pass
+
+        if colour_tier is None:
+            for cls in (c.lower() for c in (curr.get("class") or [])):
+                if cls in _CLASS_STAR_COLOURS:
+                    colour_tier = _CLASS_STAR_COLOURS[cls]
+                    break
+            if colour_tier is None and style_attr:
+                col_match = _INLINE_COLOUR_RE.search(style_attr)
+                if col_match:
+                    colour_tier = _classify_star_colour_value(col_match.group(1))
+
+        if curr is cell:
+            break
+        curr = curr.parent
+
+    return colour_tier
+
+
+def _flush_star_run(
+    soup: BeautifulSoup,
+    run_entries: list[tuple[NavigableString, int | str | None, str]],
+) -> None:
+    while run_entries and not run_entries[-1][2]:
+        run_entries.pop()
+    if not run_entries:
+        return
+
+    star_entries = [(n, t, g) for n, t, g in run_entries if g]
+    total_stars = sum(len(g) for _, _, g in star_entries)
+    if total_stars < 2:
+        run_entries.clear()
+        return
+
+    glyph_tiers: list[int | str | None] = []
+    for _, node_tier, glyphs in star_entries:
+        for ch in glyphs:
+            if ch == "★":
+                glyph_tiers.append(1)
+            elif ch == "☆":
+                glyph_tiers.append(0)
+            else:
+                glyph_tiers.append(node_tier)
+
+    if any(t == "master" for t in glyph_tiers):
+        run_entries.clear()
+        return
+
+    if not any(isinstance(t, int) and t > 0 for t in glyph_tiers):
+        run_entries.clear()
+        return
+
+    # Only treat unstyled trailing stars as unfilled (0) when filled stars carry explicit styling
+    resolved = [t if isinstance(t, int) else 0 for t in glyph_tiers]
+    if total_stars == 5 or set(resolved) <= {0, 1}:
+        star_count = sum(resolved)
+    else:
+        run_entries.clear()
+        return
+
+    if star_count <= 0:
+        run_entries.clear()
+        return
+
+    first_node = run_entries[0][0]
+    first_text = str(first_node)
+    lead_ws = first_text[: len(first_text) - len(first_text.lstrip())]
+    last_text = str(run_entries[-1][0])
+    trail_ws = last_text[len(last_text.rstrip()) :]
+
+    first_node.replace_with(soup.new_string(f"{lead_ws}{star_count}-Star{trail_ws}"))
+    for extra_node, _, _ in run_entries[1:]:
+        extra_node.replace_with(soup.new_string(""))
+
+    run_entries.clear()
+
+
+def _annotate_star_cells(soup: BeautifulSoup) -> None:
+    """
+    Convert CSS-coloured star clusters (✪/★/☆) inside table cells into explicit
+    `N-Star` labels before inline `<span>` styling tags are unwrapped.
+    """
+    for cell in soup.find_all(["td", "th"]):
+        if not any(sym in cell.get_text() for sym in _STAR_CHAR_SET):
+            continue
+
+        run_entries: list[tuple[NavigableString, int | str | None, str]] = []
+
+        def walk(container: Tag) -> None:
+            for child in list(container.children):
+                if isinstance(child, Tag):
+                    if child.name == "table":
+                        _flush_star_run(soup, run_entries)
+                        continue
+                    if child.name in _STAR_BLOCK_BREAK_TAGS:
+                        _flush_star_run(soup, run_entries)
+                        walk(child)
+                        _flush_star_run(soup, run_entries)
+                    else:
+                        walk(child)
+                elif type(child) is NavigableString:
+                    text = str(child)
+                    if not text:
+                        continue
+                    if _STAR_ONLY_RE.fullmatch(text):
+                        glyphs = "".join(ch for ch in text if ch in _STAR_CHAR_SET)
+                        if glyphs:
+                            run_entries.append((child, _get_node_star_tier(child, cell), glyphs))
+                        elif run_entries:
+                            run_entries.append((child, None, ""))
+                    else:
+                        _flush_star_run(soup, run_entries)
+
+        walk(cell)
+        _flush_star_run(soup, run_entries)
+
+
 # === INGESTION LEVEL ===
 def parse_raw_html(raw_page, min_content_chars=150):
     page_id = raw_page["page_id"]
@@ -907,6 +1143,8 @@ def parse_raw_html(raw_page, min_content_chars=150):
 
         for tabber in soup.select(".tabber, .tabber-container"):
             tabber.unwrap()
+
+        _annotate_star_cells(soup)
 
         inline_tags = ["a", "span", "b", "strong", "i", "em", "small", "code", "abbr"]
         for tag in soup.find_all(inline_tags):
